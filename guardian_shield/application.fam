@@ -1,0 +1,15 @@
+App(
+    appid="guardian_shield",
+    name="Guardian Shield",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="guardian_shield_app",
+    stack_size=8 * 1024,
+    fap_category="GPIO",
+    fap_icon="icons/shield_10px.png",
+    fap_icon_assets="icons",
+    fap_author="rkeller",
+    fap_version=(1, 0),
+    fap_description="WiFi early warning system - detects scanning and attacks via ESP32 Marauder",
+    requires=["gui", "storage", "notification"],
+    order=10,
+)
