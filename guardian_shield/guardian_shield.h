@@ -112,6 +112,12 @@ typedef enum {
     GuardianViewTextBox,
 } GuardianView;
 
+// Forward declarations for module types
+typedef struct UartManager UartManager;
+typedef struct AlertEngine AlertEngine;
+typedef struct EventLogger EventLogger;
+typedef struct MacTracker MacTracker;
+
 // Forward declaration — full definition in config/config_manager.h
 struct Whitelist;
 
@@ -121,15 +127,73 @@ typedef struct {
     Gui* gui;
     ViewDispatcher* view_dispatcher;
     SceneManager* scene_manager;
+
+    // Views
     Submenu* submenu;
+    VariableItemList* variable_item_list;
+    TextInput* text_input;
+    ByteInput* byte_input;
+    TextBox* text_box;
+    View* dashboard_view;
+
+    // Config
     GuardianConfig config;
+
+    // Services
     NotificationApp* notifications;
     Storage* storage;
+
+    // Modules
+    UartManager* uart_manager;
+    AlertEngine* alert_engine;
+    EventLogger* event_logger;
+    MacTracker* mac_tracker;
     struct Whitelist* whitelist;
+
+    // Runtime state
+    bool monitoring_active;
+    uint32_t session_start_tick;
+    uint32_t event_count;
+    uint32_t unique_mac_count;
+
+    // Text input buffers
+    char text_input_buf[64];
+    uint8_t byte_input_buf[6];
 } GuardianApp;
 
 // ── Scene handler declarations ────────────────────────────────────────────────
 
+// Scene handlers — Main Menu
 void guardian_scene_main_menu_on_enter(void* context);
 bool guardian_scene_main_menu_on_event(void* context, SceneManagerEvent event);
 void guardian_scene_main_menu_on_exit(void* context);
+
+// Scene handlers — Dashboard
+void guardian_scene_dashboard_on_enter(void* context);
+bool guardian_scene_dashboard_on_event(void* context, SceneManagerEvent event);
+void guardian_scene_dashboard_on_exit(void* context);
+
+// Scene handlers — Alert Config
+void guardian_scene_alert_config_on_enter(void* context);
+bool guardian_scene_alert_config_on_event(void* context, SceneManagerEvent event);
+void guardian_scene_alert_config_on_exit(void* context);
+
+// Scene handlers — Honeypot Config
+void guardian_scene_honeypot_config_on_enter(void* context);
+bool guardian_scene_honeypot_config_on_event(void* context, SceneManagerEvent event);
+void guardian_scene_honeypot_config_on_exit(void* context);
+
+// Scene handlers — Whitelist
+void guardian_scene_whitelist_on_enter(void* context);
+bool guardian_scene_whitelist_on_event(void* context, SceneManagerEvent event);
+void guardian_scene_whitelist_on_exit(void* context);
+
+// Scene handlers — Log Viewer
+void guardian_scene_log_viewer_on_enter(void* context);
+bool guardian_scene_log_viewer_on_event(void* context, SceneManagerEvent event);
+void guardian_scene_log_viewer_on_exit(void* context);
+
+// Scene handlers — Log Detail
+void guardian_scene_log_detail_on_enter(void* context);
+bool guardian_scene_log_detail_on_event(void* context, SceneManagerEvent event);
+void guardian_scene_log_detail_on_exit(void* context);
