@@ -11,5 +11,6 @@ App(
     fap_version=(1, 0),
     fap_description="WiFi early warning system - detects scanning and attacks via ESP32 Marauder",
     requires=["gui", "storage", "notification"],
+    sources=["*.c*", "!tests"],
     order=10,
 )
