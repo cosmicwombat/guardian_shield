@@ -1,0 +1,28 @@
+#pragma once
+
+#include "guardian_shield.h"
+
+typedef struct UartManager UartManager;
+
+typedef void (*UartEventCallback)(GuardianEvent* event, void* context);
+
+UartManager* uart_manager_alloc(void);
+void uart_manager_free(UartManager* mgr);
+void uart_manager_set_event_callback(UartManager* mgr, UartEventCallback cb, void* ctx);
+void uart_manager_set_honeypot_ssid(UartManager* mgr, const char* ssid);
+void uart_manager_start(UartManager* mgr);
+void uart_manager_stop(UartManager* mgr);
+void uart_manager_send_command(UartManager* mgr, const char* cmd);
+void uart_manager_configure_cycling(UartManager* mgr,
+                                     bool sniff_probes, bool sniff_deauths,
+                                     bool sniff_beacons, bool detect_pwnagotchi);
+void uart_manager_start_cycling(UartManager* mgr);
+void uart_manager_pin_mode(UartManager* mgr, uint32_t duration_ms);
+
+typedef enum {
+    UartHealthOk,
+    UartHealthChecking,
+    UartHealthError,
+} UartHealthStatus;
+
+UartHealthStatus uart_manager_get_health(UartManager* mgr);
