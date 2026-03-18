@@ -46,7 +46,7 @@ void threat_scorer_score(GuardianEvent* event, MacTracker* tracker, const Whitel
 
     if(whitelist && whitelist_manager_check(whitelist, event->src_mac)) {
         event->score = 0;
-        event->severity = GuardianSeverityLow;
+        event->severity = GuardianSeverityNone;
         return;
     }
 
