@@ -112,6 +112,9 @@ typedef enum {
     GuardianViewTextBox,
 } GuardianView;
 
+// Forward declaration — full definition in config/config_manager.h
+struct Whitelist;
+
 // ── App struct ────────────────────────────────────────────────────────────────
 
 typedef struct {
@@ -122,6 +125,7 @@ typedef struct {
     GuardianConfig config;
     NotificationApp* notifications;
     Storage* storage;
+    struct Whitelist* whitelist;
 } GuardianApp;
 
 // ── Scene handler declarations ────────────────────────────────────────────────
