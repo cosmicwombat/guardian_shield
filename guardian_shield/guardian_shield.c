@@ -5,27 +5,6 @@
 #include "logging/event_logger.h"
 #include "config/config_manager.h"
 
-// ── Stub scene: Dashboard ─────────────────────────────────────────────────────
-
-void guardian_scene_dashboard_on_enter(void* context) {
-    GuardianApp* app = context;
-    submenu_reset(app->submenu);
-    submenu_set_header(app->submenu, "Dashboard");
-    submenu_add_item(app->submenu, "Coming Soon", 0, NULL, NULL);
-    view_dispatcher_switch_to_view(app->view_dispatcher, GuardianViewSubmenu);
-}
-
-bool guardian_scene_dashboard_on_event(void* context, SceneManagerEvent event) {
-    UNUSED(context);
-    UNUSED(event);
-    return false;
-}
-
-void guardian_scene_dashboard_on_exit(void* context) {
-    GuardianApp* app = context;
-    submenu_reset(app->submenu);
-}
-
 // ── Stub scene: Alert Config ──────────────────────────────────────────────────
 
 void guardian_scene_alert_config_on_enter(void* context) {
