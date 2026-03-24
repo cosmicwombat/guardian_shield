@@ -80,6 +80,42 @@ bool event_logger_start_session(EventLogger* logger) {
     return true;
 }
 
+void event_logger_log_session_start(EventLogger* logger, const GuardianConfig* config) {
+    if(!logger->session_active || !logger->stream) return;
+
+    DateTime dt;
+    furi_hal_rtc_get_datetime(&dt);
+
+    FuriString* line = furi_string_alloc_printf(
+        "{\"type\":\"SESSION_START\","
+        "\"ts\":\"%04d-%02d-%02dT%02d:%02d:%02d\","
+        "\"firmware_version\":\"1.0.0\","
+        "\"discovery_duration_ms\":15000,"
+        "\"config\":{"
+        "\"honeypot_ssid\":\"%s\","
+        "\"honeypot_broadcast\":%s,"
+        "\"sniff_probes\":%s,"
+        "\"sniff_deauths\":%s,"
+        "\"sniff_beacons\":%s,"
+        "\"detect_pwnagotchi\":%s,"
+        "\"alert_led_threshold\":%d,"
+        "\"alert_vibro_threshold\":%d,"
+        "\"alert_speaker_threshold\":%d}}\n",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second,
+        config->honeypot.ssid,
+        config->honeypot.broadcast ? "true" : "false",
+        config->honeypot.sniff_probes ? "true" : "false",
+        config->honeypot.sniff_deauths ? "true" : "false",
+        config->honeypot.sniff_beacons ? "true" : "false",
+        config->honeypot.detect_pwnagotchi ? "true" : "false",
+        (int)config->alerts.led.threshold,
+        (int)config->alerts.vibration.threshold,
+        (int)config->alerts.speaker.threshold);
+
+    stream_write_string(logger->stream, line);
+    furi_string_free(line);
+}
+
 void event_logger_log_event(EventLogger* logger, const GuardianEvent* event) {
     if(!logger->session_active || !logger->stream) return;
 

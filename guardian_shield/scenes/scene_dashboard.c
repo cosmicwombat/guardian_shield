@@ -323,8 +323,12 @@ bool guardian_scene_dashboard_on_event(void* context, SceneManagerEvent event) {
             // Log to SD — deferred start so it doesn't race with UART init
             if(!log_session_started) {
                 event_logger_start_session(app->event_logger);
+                event_logger_log_session_start(app->event_logger, &app->config);
                 log_session_started = true;
             }
+
+            // Assign monotonically increasing event ID on main thread
+            ev.id = app->event_count++;
             event_logger_log_event(app->event_logger, &ev);
 
             with_view_model(
