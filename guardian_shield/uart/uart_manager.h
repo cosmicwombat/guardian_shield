@@ -20,6 +20,10 @@ void uart_manager_configure_cycling(UartManager* mgr,
 void uart_manager_start_cycling(UartManager* mgr);
 void uart_manager_pin_mode(UartManager* mgr, uint32_t duration_ms);
 
+// Discovery: sniff beacons for duration_ms then fire WorkerEvtDiscoveryDone
+void uart_manager_start_discovery(UartManager* mgr, uint32_t duration_ms);
+bool uart_manager_is_discovering(UartManager* mgr);
+
 // Honeypot AP: broadcast a fake AP beacon with the given SSID
 void uart_manager_start_honeypot_ap(UartManager* mgr, const char* ssid);
 void uart_manager_stop_honeypot_ap(UartManager* mgr);

@@ -17,6 +17,7 @@
 #define DASHBOARD_MAX_EVENTS 8
 #define REFRESH_INTERVAL_MS  200
 #define CUSTOM_EVENT_REFRESH 1
+#define DISCOVERY_DURATION_MS 15000  // 15s SSID discovery before threat monitoring
 
 // ── Dashboard model ───────────────────────────────────────────────────────────
 
@@ -29,6 +30,7 @@ typedef struct {
     uint16_t max_score;
     UartHealthStatus health;
     uint32_t baseline_remaining_sec;  // 0 = learning done
+    bool discovering;                 // true during SSID discovery phase
 } DashboardModel;
 
 // ── Refresh timer ─────────────────────────────────────────────────────────────
@@ -88,7 +90,9 @@ static void dashboard_draw_callback(Canvas* canvas, void* model_ptr) {
     canvas_draw_str(canvas, 0, 8, esp_status);
 
     char stats_buf[32];
-    if(m->baseline_remaining_sec > 0) {
+    if(m->discovering) {
+        snprintf(stats_buf, sizeof(stats_buf), "SCANNING SSIDs...");
+    } else if(m->baseline_remaining_sec > 0) {
         snprintf(stats_buf, sizeof(stats_buf), "LEARN:%lus",
                  (unsigned long)m->baseline_remaining_sec);
     } else {
@@ -257,13 +261,10 @@ void guardian_scene_dashboard_on_enter(void* context) {
     subghz_monitor_set_event_callback(app->subghz_monitor, dashboard_subghz_event_callback, app);
     ble_scanner_set_event_callback(app->ble_scanner, dashboard_ble_event_callback, app);
 
-    // Start honeypot AP broadcast if enabled
-    if(app->config.honeypot.broadcast && app->config.honeypot.ssid[0] != '\0') {
-        uart_manager_start_honeypot_ap(app->uart_manager, app->config.honeypot.ssid);
-    }
-
-    // Start scanning (UART + Sub-GHz already running at app level)
-    uart_manager_start_cycling(app->uart_manager);
+    // Start with SSID discovery phase (sniffbeacon for 15s)
+    // then automatically transition to normal threat-monitoring cycling.
+    // Honeypot broadcast is deferred until after discovery.
+    uart_manager_start_discovery(app->uart_manager, DISCOVERY_DURATION_MS);
     subghz_monitor_start_scanning(app->subghz_monitor);
     ble_scanner_start_scanning(app->ble_scanner);
 
@@ -285,16 +286,30 @@ bool guardian_scene_dashboard_on_event(void* context, SceneManagerEvent event) {
     GuardianApp* app = context;
 
     if(event.type == SceneManagerEventTypeCustom && event.event == CUSTOM_EVENT_REFRESH) {
+        // Check if discovery phase just ended — start honeypot if configured
+        bool was_discovering = uart_manager_is_discovering(app->uart_manager);
+        // (discovery_timer fires WorkerEvtDiscoveryDone which clears the flag
+        //  and starts cycling automatically inside the worker)
+
         // Auto-stop baseline learning after timeout
         if(app->baseline && baseline_is_learning(app->baseline) &&
            baseline_learning_remaining_sec(app->baseline) == 0) {
             baseline_stop_learning(app->baseline);
         }
 
-        // Update baseline countdown in model
+        // Update discovery + baseline state in model
+        bool discovering_now = uart_manager_is_discovering(app->uart_manager);
+        if(was_discovering && !discovering_now) {
+            // Discovery just ended — start honeypot if configured
+            if(app->config.honeypot.broadcast && app->config.honeypot.ssid[0] != '\0') {
+                uart_manager_start_honeypot_ap(app->uart_manager, app->config.honeypot.ssid);
+            }
+        }
+
         with_view_model(
             app->dashboard_view, DashboardModel* m, {
                 m->baseline_remaining_sec = baseline_learning_remaining_sec(app->baseline);
+                m->discovering = discovering_now;
             }, false);
 
         // Drain event queue and update model — all on main thread

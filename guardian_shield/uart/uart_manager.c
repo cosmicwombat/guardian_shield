@@ -16,6 +16,7 @@ typedef enum {
     WorkerEvtRxData = (1 << 1),
     WorkerEvtCycle = (1 << 3),
     WorkerEvtHoneypotDone = (1 << 4),
+    WorkerEvtDiscoveryDone = (1 << 5),
 } WorkerEvtFlags;
 
 typedef enum {
@@ -32,6 +33,7 @@ struct UartManager {
     FuriStreamBuffer* rx_stream;
     FuriTimer* cycle_timer;
     FuriTimer* honeypot_timer;  // One-shot: ends beacon burst
+    FuriTimer* discovery_timer; // One-shot: ends discovery phase
 
     char honeypot_ssid[33];
     UartEventCallback event_cb;
@@ -43,6 +45,7 @@ struct UartManager {
     bool cycling_active;
     uint32_t pin_until;
     bool honeypot_bursting;  // true during beacon burst
+    bool discovering;        // true during SSID discovery phase
 
     // Health
     uint32_t last_rx_tick;
@@ -82,6 +85,11 @@ static void honeypot_timer_callback(void* context) {
     furi_thread_flags_set(furi_thread_get_id(mgr->worker_thread), WorkerEvtHoneypotDone);
 }
 
+static void discovery_timer_callback(void* context) {
+    UartManager* mgr = context;
+    furi_thread_flags_set(furi_thread_get_id(mgr->worker_thread), WorkerEvtDiscoveryDone);
+}
+
 static void uart_tx(UartManager* mgr, const char* cmd) {
     size_t len = strlen(cmd);
     furi_hal_serial_tx(mgr->serial, (uint8_t*)cmd, len);
@@ -105,7 +113,7 @@ static int32_t uart_worker(void* context) {
 
     while(true) {
         uint32_t flags = furi_thread_flags_wait(
-            WorkerEvtStop | WorkerEvtRxData | WorkerEvtCycle | WorkerEvtHoneypotDone,
+            WorkerEvtStop | WorkerEvtRxData | WorkerEvtCycle | WorkerEvtHoneypotDone | WorkerEvtDiscoveryDone,
             FuriFlagWaitAny,
             100);
 
@@ -139,6 +147,21 @@ static int32_t uart_worker(void* context) {
                         line_buf[line_pos++] = rx_buf[i];
                     }
                 }
+            }
+        }
+
+        // Discovery phase finished — stop beacon sniff, start normal cycling
+        if(!(flags & FuriFlagError) && (flags & WorkerEvtDiscoveryDone)) {
+            if(mgr->discovering) {
+                mgr->discovering = false;
+                uart_tx(mgr, "stopscan");
+                furi_delay_ms(200);
+
+                // Transition to normal threat-monitoring cycling
+                mgr->current_mode = next_enabled_mode(mgr, SniffModeCount - 1);
+                uart_tx(mgr, sniff_commands[mgr->current_mode]);
+                mgr->cycling_active = true;
+                furi_timer_start(mgr->cycle_timer, CYCLE_INTERVAL_MS);
             }
         }
 
@@ -219,6 +242,7 @@ UartManager* uart_manager_alloc(void) {
     mgr->rx_stream = furi_stream_buffer_alloc(RX_BUF_SIZE, 1);
     mgr->cycle_timer = furi_timer_alloc(cycle_timer_callback, FuriTimerTypePeriodic, mgr);
     mgr->honeypot_timer = furi_timer_alloc(honeypot_timer_callback, FuriTimerTypeOnce, mgr);
+    mgr->discovery_timer = furi_timer_alloc(discovery_timer_callback, FuriTimerTypeOnce, mgr);
 
     mgr->modes_enabled[SniffModeProbe] = true;
 
@@ -230,6 +254,7 @@ void uart_manager_free(UartManager* mgr) {
     if(mgr->running) {
         uart_manager_stop(mgr);
     }
+    furi_timer_free(mgr->discovery_timer);
     furi_timer_free(mgr->honeypot_timer);
     furi_timer_free(mgr->cycle_timer);
     furi_stream_buffer_free(mgr->rx_stream);
@@ -288,8 +313,10 @@ void uart_manager_stop(UartManager* mgr) {
 
     furi_timer_stop(mgr->cycle_timer);
     furi_timer_stop(mgr->honeypot_timer);
+    furi_timer_stop(mgr->discovery_timer);
     mgr->cycling_active = false;
     mgr->honeypot_bursting = false;
+    mgr->discovering = false;
 
     // 1. Tell ESP32 to stop scanning before we tear down
     uart_tx(mgr, "stopscan");
@@ -324,8 +351,10 @@ void uart_manager_stop(UartManager* mgr) {
 void uart_manager_stop_scanning(UartManager* mgr) {
     furi_timer_stop(mgr->cycle_timer);
     furi_timer_stop(mgr->honeypot_timer);
+    furi_timer_stop(mgr->discovery_timer);
     mgr->cycling_active = false;
     mgr->honeypot_bursting = false;
+    mgr->discovering = false;
     uart_tx(mgr, "stopscan");
     furi_delay_ms(300);
 }
@@ -368,4 +397,15 @@ void uart_manager_start_honeypot_ap(UartManager* mgr, const char* ssid) {
 
 void uart_manager_stop_honeypot_ap(UartManager* mgr) {
     mgr->honeypot_broadcast = false;
+}
+
+void uart_manager_start_discovery(UartManager* mgr, uint32_t duration_ms) {
+    mgr->discovering = true;
+    mgr->cycling_active = false;  // Don't cycle during discovery
+    uart_tx(mgr, "sniffbeacon");
+    furi_timer_start(mgr->discovery_timer, duration_ms);
+}
+
+bool uart_manager_is_discovering(UartManager* mgr) {
+    return mgr->discovering;
 }

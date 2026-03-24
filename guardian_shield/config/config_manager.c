@@ -6,7 +6,7 @@
 
 void config_manager_set_defaults(GuardianConfig* config) {
     strncpy(config->honeypot.ssid, "NETGEAR_5G_Guest", sizeof(config->honeypot.ssid));
-    config->honeypot.broadcast = true;
+    config->honeypot.broadcast = false;  // Off by default — user enables via Honeypot Config
     config->honeypot.sniff_probes = true;
     config->honeypot.sniff_deauths = true;
     config->honeypot.sniff_beacons = false;
