@@ -33,6 +33,12 @@ static const char* event_type_to_string(GuardianEventType type) {
     case GuardianEventTypeProbeScan:      return "PROBE_SCAN";
     case GuardianEventTypeDeauth:         return "DEAUTH";
     case GuardianEventTypePwnagotchi:     return "PWNAGOTCHI";
+    case GuardianEventTypeEvilTwin:       return "EVIL_TWIN";
+    case GuardianEventTypeRfSignal:       return "RF_SIGNAL";
+    case GuardianEventTypeRfJamming:      return "RF_JAMMING";
+    case GuardianEventTypeBleDevice:      return "BLE_DEVICE";
+    case GuardianEventTypeBleAirTag:      return "BLE_AIRTAG";
+    case GuardianEventTypeBleSpam:        return "BLE_SPAM";
     case GuardianEventTypeConnectionLost: return "CONNECTION_LOST";
     case GuardianEventTypeSessionSummary: return "SESSION_SUMMARY";
     default:                              return "UNKNOWN";
@@ -97,14 +103,30 @@ void event_logger_log_event(EventLogger* logger, const GuardianEvent* event) {
         mac_str,
         event->rssi);
 
-    if(event->ssid[0]) {
-        furi_string_cat_printf(line, ",\"details\":{\"ssid\":\"%s\"", event->ssid);
-        if(event->channel > 0) {
-            furi_string_cat_printf(line, ",\"channel\":%d", event->channel);
+    // Build details object with all available fields
+    {
+        bool has_detail = false;
+        if(event->ssid[0]) {
+            furi_string_cat_printf(line, ",\"details\":{\"ssid\":\"%s\"", event->ssid);
+            has_detail = true;
         }
-        furi_string_cat_printf(line, "}");
-    } else if(event->channel > 0) {
-        furi_string_cat_printf(line, ",\"details\":{\"channel\":%d}", event->channel);
+        if(event->channel > 0) {
+            furi_string_cat_printf(line, has_detail ? ",\"channel\":%d" : ",\"details\":{\"channel\":%d", event->channel);
+            has_detail = true;
+        }
+        if(event->frequency > 0) {
+            furi_string_cat_printf(line, has_detail ? ",\"frequency\":%lu" : ",\"details\":{\"frequency\":%lu",
+                                   (unsigned long)event->frequency);
+            has_detail = true;
+        }
+        if(event->ble_name[0]) {
+            furi_string_cat_printf(line, has_detail ? ",\"ble_name\":\"%s\"" : ",\"details\":{\"ble_name\":\"%s\"",
+                                   event->ble_name);
+            has_detail = true;
+        }
+        if(has_detail) {
+            furi_string_cat_printf(line, "}");
+        }
     }
 
     if(event->raw[0]) {
