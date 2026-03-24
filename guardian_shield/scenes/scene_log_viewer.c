@@ -4,13 +4,15 @@
 #include <toolbox/stream/file_stream.h>
 
 #define MAX_SESSIONS 20
+#define INDEX_DELETE_ALL  0xFFFF
 
 static char session_files[MAX_SESSIONS][64];
 static uint8_t session_count;
 static FuriString* detail_text;
 
-// Forward declaration
+// Forward declarations
 static void log_viewer_callback(void* context, uint32_t index);
+static void delete_all_callback(void* context, uint32_t index);
 
 static void load_session_list(GuardianApp* app) {
     session_count = 0;
@@ -43,6 +45,7 @@ void guardian_scene_log_viewer_on_enter(void* context) {
         for(int i = 0; i < session_count; i++) {
             submenu_add_item(app->submenu, session_files[i], i, log_viewer_callback, app);
         }
+        submenu_add_item(app->submenu, "[Delete All Sessions]", INDEX_DELETE_ALL, delete_all_callback, app);
     }
 
     view_dispatcher_switch_to_view(app->view_dispatcher, GuardianViewSubmenu);
@@ -59,7 +62,53 @@ void guardian_scene_log_viewer_on_exit(void* context) {
     submenu_reset(app->submenu);
 }
 
-// Log Detail — uses TextBox to show session summary
+// ── Delete helpers ────────────────────────────────────────────────────────────
+
+static void delete_session_file(Storage* storage, const char* filename) {
+    char path[128];
+    // filename is always <= 63 chars (from session_files[][64])
+    snprintf(path, sizeof(path), "%s/%.63s", GUARDIAN_SESSIONS_DIR, filename);
+    storage_simply_remove(storage, path);
+}
+
+static void delete_all_sessions(Storage* storage) {
+    File* dir = storage_file_alloc(storage);
+    // Collect names first — can't delete while iterating
+    char names[MAX_SESSIONS][64];
+    uint8_t count = 0;
+
+    if(storage_dir_open(dir, GUARDIAN_SESSIONS_DIR)) {
+        FileInfo info;
+        char name[64];
+        while(storage_dir_read(dir, &info, name, sizeof(name)) && count < MAX_SESSIONS) {
+            if(!(info.flags & FSF_DIRECTORY)) {
+                strncpy(names[count], name, sizeof(names[0]) - 1);
+                names[count][sizeof(names[0]) - 1] = '\0';
+                count++;
+            }
+        }
+    }
+    storage_dir_close(dir);
+    storage_file_free(dir);
+
+    for(uint8_t i = 0; i < count; i++) {
+        delete_session_file(storage, names[i]);
+    }
+}
+
+static void delete_all_callback(void* context, uint32_t index) {
+    UNUSED(index);
+    GuardianApp* app = context;
+
+    delete_all_sessions(app->storage);
+
+    // Re-enter scene to refresh the list
+    scene_manager_previous_scene(app->scene_manager);
+    scene_manager_next_scene(app->scene_manager, GuardianSceneLogViewer);
+}
+
+// ── Log Detail ───────────────────────────────────────────────────────────────
+
 static void log_viewer_callback(void* context, uint32_t index) {
     GuardianApp* app = context;
     if(index >= session_count) return;
@@ -125,8 +174,21 @@ void guardian_scene_log_detail_on_enter(void* context) {
 }
 
 bool guardian_scene_log_detail_on_event(void* context, SceneManagerEvent event) {
-    UNUSED(context);
-    UNUSED(event);
+    GuardianApp* app = context;
+
+    // Long-press OK on detail view = delete this session
+    if(event.type == SceneManagerEventTypeCustom && event.event == 1) {
+        uint32_t index = scene_manager_get_scene_state(app->scene_manager, GuardianSceneLogViewer);
+        if(index < session_count) {
+            delete_session_file(app->storage, session_files[index]);
+        }
+        // Pop back to log list and refresh
+        scene_manager_previous_scene(app->scene_manager);
+        scene_manager_previous_scene(app->scene_manager);
+        scene_manager_next_scene(app->scene_manager, GuardianSceneLogViewer);
+        return true;
+    }
+
     return false;
 }
 
