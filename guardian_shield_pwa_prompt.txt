@@ -1,0 +1,115 @@
+# Guardian Shield Log Analyzer
+
+## What This App Does
+
+Analyze wireless threat detection logs from Guardian Shield — a Flipper Zero app that monitors WiFi, Sub-GHz, and BLE radio activity using an ESP32 Marauder board. Users upload NDJSON log files from their Flipper Zero's SD card and get interactive visualizations, threat analysis, and actionable guidance for improving their Guardian Shield configuration.
+
+## Input Data Format
+
+Each log file is NDJSON (newline-delimited JSON). One file per monitoring session, named like `2026-03-24_143052.ndjson`. Each line is one of:
+
+### Event line:
+```json
+{"id":1,"ts":"2026-03-24T14:30:52","type":"DEAUTH","severity":"CRITICAL","score":85,"src_mac":"AA:BB:CC:DD:EE:FF","rssi":-35,"details":{"ssid":"MyNetwork","channel":6},"raw":"-35 Ch: 6 AA:BB:CC:DD:EE:FF -> 11:22:33:44:55:66"}
+```
+
+### Session summary line (always last line):
+```json
+{"type":"SESSION_SUMMARY","ts":"2026-03-24T15:00:00","total_events":342,"unique_macs":47,"duration_sec":1748}
+```
+
+### Event Types and What They Mean:
+- **BEACON** (base score 10) — WiFi access point advertisement. Normal unless it's an Evil Twin.
+- **PROBE_BROADCAST** (base score 10) — Device scanning for any WiFi network. Common, usually benign.
+- **PROBE_DIRECTED** (base score 35) — Device specifically probing for the user's honeypot SSID. Suspicious — someone may be scanning for known networks.
+- **PROBE_SCAN** (base score 60) — MAC address sending rapid sequential probes. Active reconnaissance indicator.
+- **DEAUTH** (base score 85) — Deauthentication frame. Strong attack indicator — someone forcing devices off a network.
+- **PWNAGOTCHI** (base score 85) — Pwnagotchi AI device detected. Automated WPA handshake capture tool.
+- **EVIL_TWIN** (base score 95) — Someone broadcasting the user's honeypot SSID. Impersonation attack.
+- **RF_SIGNAL** (base score 15) — Sub-GHz radio transmission detected (e.g., 433MHz, 868MHz). Usually benign (remotes, sensors).
+- **RF_JAMMING** (base score 90) — Sustained Sub-GHz transmission consistent with signal jamming.
+- **BLE_DEVICE** (base score 5) — Bluetooth LE device detected. Normal.
+- **BLE_AIRTAG** (base score 70) — Apple AirTag or tracker following the user.
+- **BLE_SPAM** (base score 85) — BLE advertising spam attack (Flipper Zero BLE spam, etc.).
+- **CONNECTION_LOST** — ESP32 communication lost. Hardware issue, not a threat.
+
+### Severity Levels:
+- **NONE** (score 0) — Whitelisted or system event
+- **LOW** (score 0-24) — Normal background activity
+- **MEDIUM** (score 25-49) — Noteworthy, worth monitoring
+- **HIGH** (score 50-74) — Likely targeted activity
+- **CRITICAL** (score 75-100) — Active attack detected
+
+### Score Modifiers (applied on top of base scores):
+- **RSSI proximity**: very close (> -30dBm) +30, close (> -50dBm) +15, far (< -70dBm) -10
+- **Repeat offender**: same MAC seen 2+ times +10, 4+ times +20, 8+ times +30
+- **Cross-type activity**: same MAC doing multiple attack types +40
+- **New after baseline**: MAC not seen during 60s learning phase +15, unknown SSID +10
+
+## App Features
+
+### 1. File Upload
+- Drag-and-drop zone + file picker for `.ndjson` files
+- Support uploading multiple session files at once
+- Parse and validate on load, show error for malformed lines
+- Store parsed sessions in browser (IndexedDB) so they persist
+
+### 2. Session Dashboard
+For each uploaded session, show:
+- **Summary card**: duration, total events, unique MACs, peak threat score, severity breakdown (pie/donut chart)
+- **Threat timeline**: interactive time-series chart showing events over time, color-coded by severity (green/yellow/orange/red). Zoomable. Click a point to see the event detail.
+- **Event table**: sortable, filterable table of all events. Columns: timestamp, type, severity, score, src_mac, RSSI, SSID/details. Full-text search. Export to CSV.
+
+### 3. Device Analysis
+- **MAC address table**: each unique MAC with event count, event types seen, first/last seen, average RSSI, max score
+- **Repeat offender highlighting**: MACs with cross-type activity flagged red
+- **Device timeline**: select a MAC to see its activity over time
+- **OUI lookup**: resolve MAC prefixes to manufacturer names (use a bundled OUI database or API)
+
+### 4. Multi-Session Analysis (when multiple files uploaded)
+- **Session comparison**: overlay threat timelines from different sessions
+- **Trend detection**: is the same MAC showing up across sessions? Are attacks increasing?
+- **Heatmap**: event density by hour-of-day and day-of-week across all sessions
+
+### 5. AI-Powered Analysis (use Claude API or Gemini API)
+This is the most important feature. When the user clicks "Analyze", send the session data to the LLM and generate:
+
+#### Threat Assessment Report
+- Plain-English summary of what happened during the session
+- Identify the most significant threats and explain what they mean
+- Correlate events (e.g., "MAC XX:XX... performed probe scanning followed by deauth attacks, suggesting targeted network exploitation")
+- Risk rating for the session (routine / elevated / under attack)
+
+#### Guardian Shield Configuration Guidance
+Based on the log data, generate specific recommendations for the Flipper Zero Guardian Shield project. These should be actionable code-level suggestions:
+
+- **Whitelist recommendations**: "MAC addresses AA:BB:CC:DD:EE:FF and 11:22:33:44:55:66 appear to be your own devices (seen consistently at close range with only BEACON/PROBE_BROADCAST activity). Consider adding them to your whitelist to reduce noise."
+- **Alert threshold tuning**: "Your session had 200+ LOW severity events but only 3 HIGH+. Consider raising the LED alert threshold from LOW to MEDIUM to reduce alert fatigue."
+- **Honeypot effectiveness**: "Your honeypot SSID triggered 0 PROBE_DIRECTED events. Consider changing to a more common SSID like 'ATT-WiFi' or 'xfinity' to better detect reconnaissance."
+- **Scan mode recommendations**: "No DEAUTH events detected. If you're monitoring for deauth attacks specifically, ensure sniff_deauths is enabled in your cycling config."
+- **Baseline tuning**: "12 of 47 unique MACs appeared only after the 60-second baseline window. Consider extending the baseline learning period if you're in a busy environment."
+- **New detection rules**: If patterns emerge that the current scorer doesn't handle well, suggest specific scoring adjustments (e.g., "Consider adding a modifier for MACs that appear at multiple signal strengths, suggesting a mobile attacker")
+
+#### Operational Security Briefing
+- What an attacker near the user might be doing
+- Whether the user's own devices are leaking information (probe requests revealing SSIDs they've connected to)
+- Recommendations for the user's personal WiFi security based on what was observed
+
+### 6. Report Export
+- Generate a shareable PDF or HTML report combining the visualizations and AI analysis
+- Include charts as images, event summary tables, and the full AI assessment
+- Branded with Guardian Shield logo/name
+
+## Design Guidelines
+- Dark theme by default (matches Flipper Zero aesthetic) — military/cybersecurity feel
+- Color palette: dark backgrounds (#0a0a0a, #1a1a2e), green accent (#00ff41 terminal green), severity colors (green → yellow → orange → red)
+- Monospace font for data (MAC addresses, timestamps, raw lines)
+- Responsive — works on desktop and mobile
+- The dashboard should feel like a security operations center (SOC) — clean, data-dense, professional
+
+## Technical Notes
+- All parsing is client-side — no server upload for privacy
+- AI analysis should send only summarized/aggregated data to the API, not raw log files (minimize data exposure)
+- For OUI lookup, bundle a trimmed version of the IEEE OUI database or use macvendors.com API
+- Charts: use any modern charting library (Recharts, Chart.js, D3, etc.)
+- Session data persists in IndexedDB between visits

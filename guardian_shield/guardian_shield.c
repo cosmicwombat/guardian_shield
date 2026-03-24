@@ -7,6 +7,7 @@
 #include "engine/mac_tracker.h"
 #include "logging/event_logger.h"
 #include "config/config_manager.h"
+#include "cli/cli_bridge.h"
 #include <expansion/expansion.h>
 
 // ── Scene handler tables ──────────────────────────────────────────────────────
@@ -130,6 +131,10 @@ static GuardianApp* guardian_app_alloc(void) {
     memset(app->whitelist, 0, sizeof(Whitelist));
     whitelist_manager_load(app->storage, app->whitelist);
 
+    // CLI bridge — register USB serial commands for log export
+    app->cli_bridge = cli_bridge_alloc(app->storage);
+    cli_bridge_register(app->cli_bridge);
+
     // Event queue — worker pushes, main thread drains (lives for entire app)
     app->event_queue = furi_message_queue_alloc(16, sizeof(GuardianEvent));
 
@@ -142,6 +147,10 @@ static GuardianApp* guardian_app_alloc(void) {
 }
 
 static void guardian_app_free(GuardianApp* app) {
+    // Unregister CLI commands (blocks until any in-flight command finishes)
+    cli_bridge_unregister(app->cli_bridge);
+    cli_bridge_free(app->cli_bridge);
+
     // Free event queue
     furi_message_queue_free(app->event_queue);
 

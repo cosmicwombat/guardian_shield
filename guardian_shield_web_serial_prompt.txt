@@ -1,0 +1,226 @@
+# Guardian Shield Web Serial Integration
+
+## Overview
+
+Add a "Connect to Flipper" feature to the Guardian Shield Log Analyzer PWA that uses the Web Serial API to pull log sessions directly from a Flipper Zero over USB — no SD card removal needed.
+
+## How It Works
+
+The Flipper Zero exposes a USB CDC (virtual COM port) when plugged in. The Guardian Shield FAP registers CLI commands (`gs_hello`, `gs_list`, `gs_pull`, `gs_delete`) on the Flipper's built-in CLI. The PWA sends these commands as text over serial and reads structured responses.
+
+### Architecture
+
+```
+[PWA in Chrome] <--Web Serial API--> [USB CDC] <--Flipper CLI--> [Guardian Shield CLI module] <--Storage API--> [SD card NDJSON files]
+```
+
+The Flipper's USART (hardware serial) is occupied by the ESP32 Marauder board. Log export uses the **USB CDC channel** — the same one used by the Flipper's built-in CLI (`>` prompt) and qFlipper.
+
+## Important: Flipper CLI Behavior
+
+The Flipper CLI is an interactive terminal. When you connect over serial you'll see a `>: ` prompt. Commands are sent as plain text followed by `\r\n`. The CLI echoes the command back, then the app's response follows, then a new `>: ` prompt appears.
+
+**The PWA must handle this by:**
+1. Filtering out the `>: ` prompt lines
+2. Filtering out the echoed command line
+3. Only processing lines that start with `gs:` (our protocol prefix) or are raw NDJSON (during a pull)
+
+A typical exchange looks like this over the wire:
+```
+PWA sends:    gs_hello\r\n
+Flipper echo: gs_hello\r\n
+App response: gs:hello:guardian_shield:1.0\r\n
+Prompt:       >:
+```
+
+## Serial Communication Protocol
+
+All communication is text-based, line-delimited. Commands use underscores (Flipper CLI convention). Responses use colons as delimiters with a `gs:` prefix.
+
+### Command: Handshake
+```
+Send:     gs_hello\r\n
+Response: gs:hello:guardian_shield:1.0\r\n
+```
+Used to verify Guardian Shield is running and supports the serial protocol. If the app isn't running, the Flipper CLI responds with something like "Unknown command" — the PWA should detect this and show "Guardian Shield not running on Flipper."
+
+### Command: List Sessions
+```
+Send:     gs_list\r\n
+Response: gs:list:start\r\n
+          gs:session:2026-03-24_143052:342:47:1748:14523\r\n
+          gs:session:2026-03-23_091500:128:23:900:6200\r\n
+          gs:list:end\r\n
+```
+
+Session line format: `gs:session:{name}:{total_events}:{unique_macs}:{duration_sec}:{file_size_bytes}`
+
+### Command: Pull Session
+```
+Send:     gs_pull 2026-03-24_143052\r\n
+Response: gs:pull:start:2026-03-24_143052:14523\r\n
+          {"id":1,"ts":"2026-03-24T14:30:52","type":"DEAUTH",...}\n
+          {"id":2,"ts":"2026-03-24T14:30:53","type":"PROBE_BROADCAST",...}\n
+          ... (raw NDJSON lines, one per line) ...
+          gs:pull:end:2026-03-24_143052\r\n
+```
+
+**Note:** The argument (session name) is separated by a space, not a colon — this is how the Flipper CLI passes arguments to commands.
+
+The start line includes the byte count so the PWA can show a progress bar. Between `gs:pull:start` and `gs:pull:end`, every line is raw NDJSON from the file. The PWA should accumulate these lines and parse them once the end marker arrives.
+
+### Command: Delete Session
+```
+Send:     gs_delete 2026-03-24_143052\r\n
+Response: gs:delete:ok:2026-03-24_143052\r\n
+```
+
+Frees SD card space after successful pull. PWA should confirm with the user before sending this.
+
+### Error Responses
+```
+gs:error:not_found\r\n          (session doesn't exist)
+gs:error:storage_error\r\n      (SD card read failure)
+gs:error:missing_argument\r\n   (gs_pull or gs_delete called without session name)
+```
+
+## PWA Implementation Details
+
+### Port Configuration
+```javascript
+const port = await navigator.serial.requestPort();
+await port.open({ baudRate: 115200 });
+```
+
+### Line-Based Reader
+The serial stream is a byte stream. You need to buffer and split on `\n`:
+
+```javascript
+class LineReader {
+  constructor(port) {
+    this.reader = port.readable.getReader();
+    this.buffer = '';
+  }
+
+  async readLine() {
+    while (!this.buffer.includes('\n')) {
+      const { value, done } = await this.reader.read();
+      if (done) throw new Error('Port closed');
+      this.buffer += new TextDecoder().decode(value);
+    }
+    const idx = this.buffer.indexOf('\n');
+    const line = this.buffer.slice(0, idx).replace(/\r$/, '');
+    this.buffer = this.buffer.slice(idx + 1);
+    return line;
+  }
+}
+```
+
+### Command Sender
+```javascript
+async function sendCommand(port, cmd) {
+  const writer = port.writable.getWriter();
+  await writer.write(new TextEncoder().encode(cmd + '\r\n'));
+  writer.releaseLock();
+}
+```
+
+### Response Parser
+Filter the Flipper CLI noise to get only our protocol lines:
+
+```javascript
+function isProtocolLine(line) {
+  return line.startsWith('gs:') || line.startsWith('{');  // gs: prefix or NDJSON
+}
+
+function isPrompt(line) {
+  return line.startsWith('>:') || line.trim() === '';
+}
+```
+
+### Pull Session Flow
+```javascript
+async function pullSession(port, lineReader, sessionName) {
+  await sendCommand(port, `gs_pull ${sessionName}`);
+
+  // Read until we get the start marker
+  let line;
+  do { line = await lineReader.readLine(); } while (!line.startsWith('gs:pull:start:'));
+
+  const byteCount = parseInt(line.split(':')[4]);
+  const ndjsonLines = [];
+  let bytesReceived = 0;
+
+  // Read NDJSON lines until end marker
+  while (true) {
+    line = await lineReader.readLine();
+    if (line.startsWith('gs:pull:end:')) break;
+    if (isPrompt(line) || line.startsWith('gs_pull')) continue;  // skip echo/prompt
+    ndjsonLines.push(line);
+    bytesReceived += line.length + 1;
+    updateProgress(bytesReceived / byteCount);
+  }
+
+  return ndjsonLines.join('\n');
+}
+```
+
+### UI Components
+
+1. **Connect Button** — prominent in the header/toolbar. Shows connection state:
+   - Disconnected (gray, "Connect to Flipper")
+   - Connecting (pulsing, "Connecting...")
+   - Connected (green, "Flipper Connected")
+
+2. **Session Picker** — after connection, show a list of available sessions on the Flipper with:
+   - Session name (date/time, formatted nicely)
+   - Event count, unique MACs, duration
+   - File size
+   - "Pull" button per session
+   - "Pull All" button to download everything
+   - "Delete from Flipper" option (with confirmation)
+
+3. **Transfer Progress** — when pulling a session:
+   - Progress bar based on byte count from the start line
+   - Transfer speed indicator
+   - Lines received counter
+   - Auto-parse and store in IndexedDB when complete
+
+4. **Source Indicators** — in the session list, show badges:
+   - "Local" (green) — already imported to browser
+   - "On Flipper" (orange) — available to pull
+   - "Synced" (blue) — pulled from Flipper and stored locally
+
+### Error Handling
+- **Port disconnected mid-transfer:** save partial data, offer retry from the same session
+- **Timeout:** if no response within 5 seconds after sending a command, show error and offer reconnect
+- **App not running:** if `gs_hello` gets back something other than `gs:hello:guardian_shield:*`, show "Open Guardian Shield on your Flipper first"
+- **Browser compatibility:** Web Serial is Chrome/Edge only — for Firefox/Safari, hide the Connect button entirely and rely on drag-and-drop file upload. Show a tooltip: "USB transfer requires Chrome or Edge on desktop."
+
+### Integration with Existing Log Analyzer
+
+The pulled NDJSON data feeds into the same pipeline as drag-and-drop files:
+1. Pull session over serial -> get NDJSON string
+2. Parse lines into event objects (same parser as file upload)
+3. Store in IndexedDB (same session store)
+4. Navigate to session dashboard (same views)
+
+The session picker should show both "local" (IndexedDB) and "on device" (Flipper) sessions in a unified list.
+
+## Design Notes
+
+- The "Connect to Flipper" button uses the same dark/green cybersecurity aesthetic
+- Connected state: USB icon with a green pulse dot
+- Transfer animation: terminal-style scrolling text showing lines as they arrive (behind a "show raw" toggle)
+- The serial connection panel should feel like plugging into a device — industrial, purposeful
+- Show the Flipper's firmware version from the CLI banner if available
+
+## Browser Compatibility
+
+Web Serial API is supported in:
+- Chrome 89+ (desktop)
+- Edge 89+ (desktop)
+- Opera 76+ (desktop)
+- NOT supported in Firefox, Safari, or any mobile browser
+
+For unsupported browsers, hide the "Connect to Flipper" button entirely and rely on the drag-and-drop file upload flow.

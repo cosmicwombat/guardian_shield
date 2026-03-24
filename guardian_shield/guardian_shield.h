@@ -132,6 +132,7 @@ typedef struct MacTracker MacTracker;
 typedef struct SubGhzMonitor SubGhzMonitor;
 typedef struct BleScanner BleScanner;
 typedef struct Baseline Baseline;
+typedef struct CliBridge CliBridge;
 
 // Forward declaration — full definition in config/config_manager.h
 struct Whitelist;
@@ -167,6 +168,7 @@ typedef struct {
     MacTracker* mac_tracker;
     struct Whitelist* whitelist;
     Baseline* baseline;
+    CliBridge* cli_bridge;
 
     // Event queue — worker pushes parsed events, main thread drains on refresh
     FuriMessageQueue* event_queue;

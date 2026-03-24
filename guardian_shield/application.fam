@@ -10,7 +10,7 @@ App(
     fap_author="rkeller",
     fap_version=(1, 0),
     fap_description="Multi-radio early warning system - WiFi, Sub-GHz RF, and BLE threat detection",
-    requires=["gui", "storage", "notification", "expansion", "subghz", "bt"],
+    requires=["gui", "storage", "notification", "expansion", "subghz", "bt", "cli"],
     sources=["*.c*", "!tests"],
     order=10,
 )
