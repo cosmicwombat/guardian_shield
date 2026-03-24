@@ -251,6 +251,32 @@ static bool test_lowercase_mac(void) {
     return true;
 }
 
+// ── scanap format (discovery) ─────────────────────────────────────────────────
+
+static bool test_scanap_basic(void) {
+    GuardianEvent ev;
+    const char* line = "Ch: 6 RSSI: -45 BSSID: AA:BB:CC:DD:EE:FF ESSID: MyNetwork";
+    bool ok = marauder_parse_line(line, &ev, NULL);
+    CHECK(ok);
+    CHECK(ev.type == GuardianEventTypeBeacon);
+    CHECK(ev.rssi == -45);
+    CHECK(ev.channel == 6);
+    CHECK(ev.src_mac[0] == 0xAA);
+    CHECK(ev.src_mac[5] == 0xFF);
+    CHECK(strcmp(ev.ssid, "MyNetwork") == 0);
+    return true;
+}
+
+static bool test_scanap_evil_twin(void) {
+    GuardianEvent ev;
+    const char* line = "Ch: 1 RSSI: -30 BSSID: 11:22:33:44:55:66 ESSID: FakeNet";
+    bool ok = marauder_parse_line(line, &ev, "FakeNet");
+    CHECK(ok);
+    CHECK(ev.type == GuardianEventTypeEvilTwin);
+    CHECK(strcmp(ev.ssid, "FakeNet") == 0);
+    return true;
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 int main(void) {
@@ -285,6 +311,8 @@ int main(void) {
     // Other
     RUN_TEST(test_raw_line_preserved);
     RUN_TEST(test_lowercase_mac);
+    RUN_TEST(test_scanap_basic);
+    RUN_TEST(test_scanap_evil_twin);
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

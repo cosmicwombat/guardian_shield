@@ -293,7 +293,7 @@ void uart_manager_start(UartManager* mgr) {
     furi_hal_power_enable_otg();
     furi_delay_ms(1500); // ESP32 boot time
 
-    mgr->serial = furi_hal_serial_control_acquire(FuriHalSerialIdLpuart);
+    mgr->serial = furi_hal_serial_control_acquire(FuriHalSerialIdUsart);
     furi_hal_serial_init(mgr->serial, UART_BAUD);
 
     mgr->worker_thread = furi_thread_alloc_ex("GuardianUart", 4096, uart_worker, mgr);
@@ -402,7 +402,7 @@ void uart_manager_stop_honeypot_ap(UartManager* mgr) {
 void uart_manager_start_discovery(UartManager* mgr, uint32_t duration_ms) {
     mgr->discovering = true;
     mgr->cycling_active = false;  // Don't cycle during discovery
-    uart_tx(mgr, "sniffbeacon");
+    uart_tx(mgr, "scanap");       // Marauder AP scan — lists visible SSIDs
     furi_timer_start(mgr->discovery_timer, duration_ms);
 }
 

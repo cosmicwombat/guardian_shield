@@ -127,29 +127,40 @@ bool marauder_parse_line(const char* line, GuardianEvent* out, const char* honey
         }
     }
 
-    // ── Beacon (Evil Twin Detection) ──────────────────────────────────────
-    // Format: "-45 Ch: 6 AA:BB:CC:DD:EE:FF ESSID: NetworkName"
-    // Has "ESSID: " but NOT "Client:" (distinguishes from probe requests)
+    // ── Beacon / AP Scan ────────────────────────────────────────────────────
+    // sniffbeacon format: "-45 Ch: 6 AA:BB:CC:DD:EE:FF ESSID: NetworkName"
+    // scanap format:      "Ch: 6 RSSI: -45 BSSID: AA:BB:CC:DD:EE:FF ESSID: NetworkName"
+    // Both have "ESSID: " but NOT "Client:" or " -> "
     {
         const char* essid_marker = strstr(line, "ESSID: ");
         if(essid_marker && !strstr(line, "Client:") && !strstr(line, " -> ")) {
-            /* Parse RSSI from start of line — must start with digit or minus */
-            int rssi = atoi(line);
-            if(rssi == 0 && line[0] != '0' && line[0] != '-') {
-                /* Not a valid beacon line — fall through to Pwnagotchi check */
-                goto not_beacon;
+            int rssi = 0;
+            int channel = 0;
+            uint8_t src[6] = {0};
+
+            /* Try RSSI from "RSSI: " marker (scanap format) */
+            const char* rssi_marker = strstr(line, "RSSI: ");
+            if(rssi_marker) {
+                rssi = atoi(rssi_marker + 6);
+            } else {
+                /* Try RSSI from start of line (sniffbeacon format) */
+                rssi = atoi(line);
+                if(rssi == 0 && line[0] != '0' && line[0] != '-') {
+                    goto not_beacon;
+                }
             }
 
-            /* Parse channel */
-            int channel = 0;
+            /* Parse channel from "Ch: " */
             const char* ch_marker = strstr(line, "Ch: ");
             if(ch_marker) {
                 channel = atoi(ch_marker + 4);
             }
 
-            /* Parse MAC: between channel and "ESSID:" */
-            uint8_t src[6] = {0};
-            if(ch_marker) {
+            /* Parse MAC from "BSSID: " (scanap) or after channel (sniffbeacon) */
+            const char* bssid_marker = strstr(line, "BSSID: ");
+            if(bssid_marker) {
+                parse_mac(bssid_marker + 7, src);
+            } else if(ch_marker) {
                 const char* after_ch = ch_marker + 4;
                 while(*after_ch && *after_ch != ' ') after_ch++;
                 while(*after_ch == ' ') after_ch++;
