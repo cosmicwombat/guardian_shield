@@ -15,6 +15,7 @@ typedef enum {
     WorkerEvtStop = (1 << 0),
     WorkerEvtRxData = (1 << 1),
     WorkerEvtCycle = (1 << 3),
+    WorkerEvtHoneypotDone = (1 << 4),
 } WorkerEvtFlags;
 
 typedef enum {
@@ -30,6 +31,7 @@ struct UartManager {
     FuriThread* worker_thread;
     FuriStreamBuffer* rx_stream;
     FuriTimer* cycle_timer;
+    FuriTimer* honeypot_timer;  // One-shot: ends beacon burst
 
     char honeypot_ssid[33];
     UartEventCallback event_cb;
@@ -40,6 +42,7 @@ struct UartManager {
     SniffMode current_mode;
     bool cycling_active;
     uint32_t pin_until;
+    bool honeypot_bursting;  // true during beacon burst
 
     // Health
     uint32_t last_rx_tick;
@@ -74,6 +77,11 @@ static void cycle_timer_callback(void* context) {
     furi_thread_flags_set(furi_thread_get_id(mgr->worker_thread), WorkerEvtCycle);
 }
 
+static void honeypot_timer_callback(void* context) {
+    UartManager* mgr = context;
+    furi_thread_flags_set(furi_thread_get_id(mgr->worker_thread), WorkerEvtHoneypotDone);
+}
+
 static void uart_tx(UartManager* mgr, const char* cmd) {
     size_t len = strlen(cmd);
     furi_hal_serial_tx(mgr->serial, (uint8_t*)cmd, len);
@@ -97,7 +105,7 @@ static int32_t uart_worker(void* context) {
 
     while(true) {
         uint32_t flags = furi_thread_flags_wait(
-            WorkerEvtStop | WorkerEvtRxData | WorkerEvtCycle,
+            WorkerEvtStop | WorkerEvtRxData | WorkerEvtCycle | WorkerEvtHoneypotDone,
             FuriFlagWaitAny,
             100);
 
@@ -134,8 +142,21 @@ static int32_t uart_worker(void* context) {
             }
         }
 
+        // Honeypot burst finished — stop beacon, resume sniffing
+        if(!(flags & FuriFlagError) && (flags & WorkerEvtHoneypotDone)) {
+            if(mgr->honeypot_bursting) {
+                mgr->honeypot_bursting = false;
+                uart_tx(mgr, "stopscan");
+                furi_delay_ms(200);
+
+                // Resume sniffing
+                mgr->current_mode = next_enabled_mode(mgr, mgr->current_mode);
+                uart_tx(mgr, sniff_commands[mgr->current_mode]);
+            }
+        }
+
         if(flags & WorkerEvtCycle) {
-            if(mgr->cycling_active) {
+            if(mgr->cycling_active && !mgr->honeypot_bursting) {
                 if(mgr->pin_until > 0 && furi_get_tick() < mgr->pin_until) {
                     continue;
                 }
@@ -144,23 +165,21 @@ static int32_t uart_worker(void* context) {
                 uart_tx(mgr, "stopscan");
                 furi_delay_ms(200);
 
-                // Short honeypot beacon burst before each sniff cycle
-                // This keeps the SSID visible while maximizing sniff time
+                // Non-blocking honeypot beacon burst before sniff cycle
                 if(mgr->honeypot_broadcast && mgr->honeypot_ssid[0] != '\0') {
                     char cmd[64];
                     snprintf(cmd, sizeof(cmd), "ssid -a -n %s", mgr->honeypot_ssid);
                     uart_tx(mgr, cmd);
                     furi_delay_ms(100);
                     uart_tx(mgr, "attack -t beacon -l");
-                    // Broadcast for a short burst, then stop and sniff
-                    furi_delay_ms(HONEYPOT_BURST_MS);
-                    uart_tx(mgr, "stopscan");
-                    furi_delay_ms(200);
+                    mgr->honeypot_bursting = true;
+                    // Fire one-shot timer — worker stays responsive to RX + Stop
+                    furi_timer_start(mgr->honeypot_timer, HONEYPOT_BURST_MS);
+                } else {
+                    // No honeypot — go straight to sniffing
+                    mgr->current_mode = next_enabled_mode(mgr, mgr->current_mode);
+                    uart_tx(mgr, sniff_commands[mgr->current_mode]);
                 }
-
-                // Always resume sniffing after beacon burst
-                mgr->current_mode = next_enabled_mode(mgr, mgr->current_mode);
-                uart_tx(mgr, sniff_commands[mgr->current_mode]);
             }
         }
 
@@ -199,6 +218,7 @@ UartManager* uart_manager_alloc(void) {
 
     mgr->rx_stream = furi_stream_buffer_alloc(RX_BUF_SIZE, 1);
     mgr->cycle_timer = furi_timer_alloc(cycle_timer_callback, FuriTimerTypePeriodic, mgr);
+    mgr->honeypot_timer = furi_timer_alloc(honeypot_timer_callback, FuriTimerTypeOnce, mgr);
 
     mgr->modes_enabled[SniffModeProbe] = true;
 
@@ -210,6 +230,7 @@ void uart_manager_free(UartManager* mgr) {
     if(mgr->running) {
         uart_manager_stop(mgr);
     }
+    furi_timer_free(mgr->honeypot_timer);
     furi_timer_free(mgr->cycle_timer);
     furi_stream_buffer_free(mgr->rx_stream);
     free(mgr);
@@ -266,7 +287,9 @@ void uart_manager_stop(UartManager* mgr) {
     if(!mgr->running) return;  // Already stopped
 
     furi_timer_stop(mgr->cycle_timer);
+    furi_timer_stop(mgr->honeypot_timer);
     mgr->cycling_active = false;
+    mgr->honeypot_bursting = false;
 
     // 1. Tell ESP32 to stop scanning before we tear down
     uart_tx(mgr, "stopscan");
@@ -300,7 +323,9 @@ void uart_manager_stop(UartManager* mgr) {
 // Scene-level: just send stopscan, don't tear down UART
 void uart_manager_stop_scanning(UartManager* mgr) {
     furi_timer_stop(mgr->cycle_timer);
+    furi_timer_stop(mgr->honeypot_timer);
     mgr->cycling_active = false;
+    mgr->honeypot_bursting = false;
     uart_tx(mgr, "stopscan");
     furi_delay_ms(300);
 }
