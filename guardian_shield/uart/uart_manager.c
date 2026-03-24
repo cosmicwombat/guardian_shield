@@ -44,6 +44,13 @@ struct UartManager {
     uint32_t last_rx_tick;
     UartHealthStatus health;
     uint8_t retry_count;
+
+    // Honeypot AP broadcast
+    bool honeypot_broadcast;
+    bool honeypot_phase;  // false = sniff, true = beacon burst
+
+    // Lifecycle
+    bool running;  // true after start(), false after stop()
 };
 
 static const char* sniff_commands[] = {
@@ -70,7 +77,7 @@ static void cycle_timer_callback(void* context) {
 static void uart_tx(UartManager* mgr, const char* cmd) {
     size_t len = strlen(cmd);
     furi_hal_serial_tx(mgr->serial, (uint8_t*)cmd, len);
-    furi_hal_serial_tx(mgr->serial, (uint8_t*)"\n", 1);
+    furi_hal_serial_tx(mgr->serial, (uint8_t*)"\r\n", 2);
     furi_hal_serial_tx_wait_complete(mgr->serial);
 }
 
@@ -111,11 +118,13 @@ static int32_t uart_worker(void* context) {
                         if(line_pos > 0) {
                             line_buf[line_pos] = '\0';
                             GuardianEvent event = {0};
+                            // Check callback under NULL guard — scene clears this on exit
                             if(marauder_parse_line(line_buf, &event, mgr->honeypot_ssid)) {
                                 if(mgr->event_cb) {
                                     mgr->event_cb(&event, mgr->event_ctx);
                                 }
                             }
+                            // Unparsed lines are silently discarded when no callback
                             line_pos = 0;
                         }
                     } else if(line_pos < LINE_BUF_SIZE - 1) {
@@ -135,8 +144,21 @@ static int32_t uart_worker(void* context) {
                 uart_tx(mgr, "stopscan");
                 furi_delay_ms(200);
 
-                mgr->current_mode = next_enabled_mode(mgr, mgr->current_mode);
-                uart_tx(mgr, sniff_commands[mgr->current_mode]);
+                // Interleave honeypot beacon with sniffing
+                if(mgr->honeypot_broadcast && !mgr->honeypot_phase) {
+                    // Beacon burst phase: broadcast honeypot SSID for one cycle
+                    char cmd[64];
+                    snprintf(cmd, sizeof(cmd), "ssid -a -n %s", mgr->honeypot_ssid);
+                    uart_tx(mgr, cmd);
+                    furi_delay_ms(100);
+                    uart_tx(mgr, "attack -t beacon -l");
+                    mgr->honeypot_phase = true;
+                } else {
+                    // Normal sniff phase
+                    mgr->honeypot_phase = false;
+                    mgr->current_mode = next_enabled_mode(mgr, mgr->current_mode);
+                    uart_tx(mgr, sniff_commands[mgr->current_mode]);
+                }
             }
         }
 
@@ -154,6 +176,7 @@ health_check:
 
                     if(mgr->retry_count >= 3) {
                         mgr->health = UartHealthError;
+                        // Don't send event if callback is NULL (scene exited)
                         if(mgr->event_cb) {
                             GuardianEvent evt = {0};
                             evt.type = GuardianEventTypeConnectionLost;
@@ -181,6 +204,10 @@ UartManager* uart_manager_alloc(void) {
 }
 
 void uart_manager_free(UartManager* mgr) {
+    // Safety: stop if still running
+    if(mgr->running) {
+        uart_manager_stop(mgr);
+    }
     furi_timer_free(mgr->cycle_timer);
     furi_stream_buffer_free(mgr->rx_stream);
     free(mgr);
@@ -195,21 +222,33 @@ void uart_manager_set_honeypot_ssid(UartManager* mgr, const char* ssid) {
     if(ssid) {
         strncpy(mgr->honeypot_ssid, ssid, sizeof(mgr->honeypot_ssid) - 1);
         mgr->honeypot_ssid[sizeof(mgr->honeypot_ssid) - 1] = '\0';
+        // Sanitize: strip control characters that could inject Marauder commands
+        for(size_t i = 0; mgr->honeypot_ssid[i] != '\0'; i++) {
+            char c = mgr->honeypot_ssid[i];
+            if(c == '\n' || c == '\r' || c == ';' || c == '|') {
+                mgr->honeypot_ssid[i] = '_';
+            }
+        }
     } else {
         mgr->honeypot_ssid[0] = '\0';
     }
 }
 
 void uart_manager_start(UartManager* mgr) {
-    if(!furi_hal_power_is_otg_enabled()) {
-        furi_hal_power_enable_otg();
+    if(mgr->running) return;  // Already running
+
+    // OTG power for ESP32 — cycle off/on for clean state
+    if(furi_hal_power_is_otg_enabled()) {
+        furi_hal_power_disable_otg();
+        furi_delay_ms(200);
     }
-    furi_delay_ms(1000);
+    furi_hal_power_enable_otg();
+    furi_delay_ms(1500); // ESP32 boot time
 
     mgr->serial = furi_hal_serial_control_acquire(FuriHalSerialIdUsart);
     furi_hal_serial_init(mgr->serial, UART_BAUD);
 
-    mgr->worker_thread = furi_thread_alloc_ex("GuardianUart", 2048, uart_worker, mgr);
+    mgr->worker_thread = furi_thread_alloc_ex("GuardianUart", 4096, uart_worker, mgr);
     furi_thread_start(mgr->worker_thread);
 
     furi_hal_serial_async_rx_start(mgr->serial, uart_rx_callback, mgr, false);
@@ -218,26 +257,50 @@ void uart_manager_start(UartManager* mgr) {
     furi_delay_ms(500);
 
     mgr->last_rx_tick = furi_get_tick();
+    mgr->running = true;
 }
 
 void uart_manager_stop(UartManager* mgr) {
+    if(!mgr->running) return;  // Already stopped
+
     furi_timer_stop(mgr->cycle_timer);
     mgr->cycling_active = false;
 
+    // 1. Tell ESP32 to stop scanning before we tear down
     uart_tx(mgr, "stopscan");
-    furi_delay_ms(200);
+    furi_delay_ms(300);
 
+    // 2. Stop RX — no more data will arrive
+    furi_hal_serial_async_rx_stop(mgr->serial);
+
+    // 2. Clear the event callback so worker discards any buffered data
+    mgr->event_cb = NULL;
+    mgr->event_ctx = NULL;
+
+    // 3. Signal worker to stop and wait for it to fully exit
     furi_thread_flags_set(furi_thread_get_id(mgr->worker_thread), WorkerEvtStop);
     furi_thread_join(mgr->worker_thread);
     furi_thread_free(mgr->worker_thread);
+    mgr->worker_thread = NULL;
 
-    furi_hal_serial_async_rx_stop(mgr->serial);
+    // 4. Release serial and power
     furi_hal_serial_deinit(mgr->serial);
     furi_hal_serial_control_release(mgr->serial);
+    mgr->serial = NULL;
 
     if(furi_hal_power_is_otg_enabled()) {
         furi_hal_power_disable_otg();
     }
+
+    mgr->running = false;
+}
+
+// Scene-level: just send stopscan, don't tear down UART
+void uart_manager_stop_scanning(UartManager* mgr) {
+    furi_timer_stop(mgr->cycle_timer);
+    mgr->cycling_active = false;
+    uart_tx(mgr, "stopscan");
+    furi_delay_ms(300);
 }
 
 void uart_manager_send_command(UartManager* mgr, const char* cmd) {
@@ -268,4 +331,16 @@ void uart_manager_pin_mode(UartManager* mgr, uint32_t duration_ms) {
 
 UartHealthStatus uart_manager_get_health(UartManager* mgr) {
     return mgr->health;
+}
+
+void uart_manager_start_honeypot_ap(UartManager* mgr, const char* ssid) {
+    if(!ssid || ssid[0] == '\0') return;
+    // Just set the flag — cycling handler interleaves beacon bursts
+    mgr->honeypot_broadcast = true;
+    mgr->honeypot_phase = false;
+}
+
+void uart_manager_stop_honeypot_ap(UartManager* mgr) {
+    mgr->honeypot_broadcast = false;
+    mgr->honeypot_phase = false;
 }

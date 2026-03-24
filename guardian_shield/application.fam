@@ -9,8 +9,8 @@ App(
     fap_icon_assets="icons",
     fap_author="rkeller",
     fap_version=(1, 0),
-    fap_description="WiFi early warning system - detects scanning and attacks via ESP32 Marauder",
-    requires=["gui", "storage", "notification"],
+    fap_description="Multi-radio early warning system - WiFi, Sub-GHz RF, and BLE threat detection",
+    requires=["gui", "storage", "notification", "expansion", "subghz", "bt"],
     sources=["*.c*", "!tests"],
     order=10,
 )

@@ -5,12 +5,21 @@ extern bool whitelist_manager_check(const Whitelist* whitelist, const uint8_t ma
 
 static int base_score_for_type(GuardianEventType type) {
     switch(type) {
+    // WiFi
     case GuardianEventTypeBeacon:        return 10;
     case GuardianEventTypeProbeBroadcast: return 10;
     case GuardianEventTypeProbeDirected: return 35;
     case GuardianEventTypeProbeScan:     return 60;
     case GuardianEventTypeDeauth:        return 85;
     case GuardianEventTypePwnagotchi:    return 85;
+    case GuardianEventTypeEvilTwin:     return 95;
+    // Sub-GHz
+    case GuardianEventTypeRfSignal:      return 15;
+    case GuardianEventTypeRfJamming:     return 90;
+    // BLE
+    case GuardianEventTypeBleDevice:     return 5;
+    case GuardianEventTypeBleAirTag:     return 70;
+    case GuardianEventTypeBleSpam:       return 85;
     default:                             return 0;
     }
 }
@@ -37,7 +46,11 @@ static GuardianSeverity severity_from_score(int score) {
     return GuardianSeverityLow;
 }
 
-void threat_scorer_score(GuardianEvent* event, MacTracker* tracker, const Whitelist* whitelist) {
+void threat_scorer_score(
+    GuardianEvent* event,
+    MacTracker* tracker,
+    const Whitelist* whitelist,
+    const Baseline* baseline) {
     if(event->type == GuardianEventTypeConnectionLost || event->type == GuardianEventTypeSessionSummary) {
         event->score = 0;
         event->severity = GuardianSeverityNone;
@@ -59,6 +72,16 @@ void threat_scorer_score(GuardianEvent* event, MacTracker* tracker, const Whitel
 
         if(mac_tracker_has_cross_type(tracker, event->src_mac)) {
             score += 40;
+        }
+    }
+
+    // Baseline modifier: new SSID or MAC after learning phase → suspicious
+    if(baseline && baseline_is_active(baseline)) {
+        if(baseline_is_new_mac(baseline, event->src_mac)) {
+            score += 15;
+        }
+        if(baseline_is_new_ssid(baseline, event->ssid)) {
+            score += 10;
         }
     }
 

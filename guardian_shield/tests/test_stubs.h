@@ -26,6 +26,12 @@ typedef enum {
     GuardianEventTypeProbeScan,
     GuardianEventTypeDeauth,
     GuardianEventTypePwnagotchi,
+    GuardianEventTypeEvilTwin,
+    GuardianEventTypeRfSignal,
+    GuardianEventTypeRfJamming,
+    GuardianEventTypeBleDevice,
+    GuardianEventTypeBleAirTag,
+    GuardianEventTypeBleSpam,
     GuardianEventTypeConnectionLost,
     GuardianEventTypeSessionSummary,
     GuardianEventTypeCount,
@@ -55,7 +61,13 @@ typedef struct {
     char ssid[33];
     uint8_t channel;
     uint8_t dst_mac[6];
+    uint32_t frequency;
+    char ble_name[16];
     char raw[128];
 } GuardianEvent;
 
-// ── Stubs for other types referenced transitively (none needed yet) ───────────
+// ── Flipper API stubs for host-side testing ──────────────────────────────────
+
+__attribute__((unused)) static uint32_t _furi_test_tick = 0;
+__attribute__((unused)) static inline uint32_t furi_get_tick(void) { return _furi_test_tick; }
+__attribute__((unused)) static inline void furi_test_set_tick(uint32_t tick) { _furi_test_tick = tick; }

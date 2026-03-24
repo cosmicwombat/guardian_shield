@@ -1,60 +1,13 @@
 /*
  * Host-side tests for the Marauder parser.
  *
- * Strategy to avoid Flipper SDK dependencies:
- *   1. Include test_stubs.h which defines all needed types.
- *   2. Define GUARDIAN_SHIELD_H so that guardian_shield.h's include guard
- *      fires immediately (preventing the Flipper includes from being seen).
- *      guardian_shield.h uses #pragma once — on GCC/Clang #pragma once is
- *      keyed on the physical file path, so we cannot fake it with a macro.
- *      Instead we create a thin wrapper: we prevent marauder_parser.h from
- *      being processed by defining its guard too, then pull in marauder_parser.c
- *      after our stubs are in place.
- *   3. Include marauder_parser.c directly so the compiler sees our stubs
- *      instead of the Flipper headers.
+ * Tests match the actual Marauder v1.11.0 serial output format:
+ *   sniffprobe:      "-45 Ch: 6 Client: AA:BB:CC:DD:EE:FF Requesting: NetworkName"
+ *   sniffdeauth:     "-40 Ch: 6 AA:BB:CC:DD:EE:FF -> 11:22:33:44:55:66"
+ *   sniffpwnagotchi: "Pwnagotchi beacon detected!"
  */
 
-/* Step 1: bring in the stub types */
 #include "test_stubs.h"
-
-/*
- * Step 2: trick the compiler into skipping marauder_parser.h's transitive
- * Flipper includes.  We define a fake guardian_shield.h include path guard
- * that won't work for #pragma once — so instead we re-define the include by
- * providing the header contents inline via the stubs already included above,
- * and then we directly include the .c file.
- *
- * To prevent marauder_parser.h from being included a second time when we
- * #include the .c, we forward-declare the function prototype here so the
- * compiler is satisfied, and then we include a "shim" approach:
- * We define MARAUDER_PARSER_H_INCLUDED as a signal, but since marauder_parser.h
- * uses #pragma once (path-based), we just include the .c directly — the .c
- * includes marauder_parser.h which includes guardian_shield.h.  We cannot
- * prevent that chain with macros alone.
- *
- * Cleanest host-test approach: compile test_parser.c together with
- * marauder_parser.c, but supply replacement headers via -I ordering or
- * wrapper headers.  We use a local wrapper in the tests/ directory.
- */
-
-/*
- * The above analysis shows the simplest solution is a local shim header.
- * We place a guardian_shield.h shim in this directory and let -I.. find the
- * real one for firmware builds.  But we don't want to create a file that
- * confuses ufbt.
- *
- * Final chosen approach (zero extra files):
- *   - Use the Makefile flag -I. so that tests/ is searched first.
- *   - Place a guardian_shield.h shim IN tests/ that just re-includes
- *     test_stubs.h.  That file will shadow the real guardian_shield.h when
- *     compiling tests.
- *
- * Since the Makefile uses -I.. (parent = guardian_shield/), we add -I.
- * (tests/) BEFORE -I.. so tests/guardian_shield.h wins.
- *
- * For this file we just include normally — the Makefile handles the -I order.
- */
-
 #include "uart/marauder_parser.h"
 
 #include <stdio.h>
@@ -77,21 +30,21 @@ static int tests_passed = 0;
 #define RUN_TEST(fn)                                          \
     do {                                                      \
         tests_run++;                                          \
-        printf("%-45s", #fn " ...");                          \
+        printf("%-50s", #fn " ...");                          \
         if(fn()) {                                            \
             printf("PASS\n");                                 \
             tests_passed++;                                   \
         }                                                     \
     } while(0)
 
-// ── Tests ─────────────────────────────────────────────────────────────────────
+// ── Probe tests ───────────────────────────────────────────────────────────────
 
-static bool test_parse_probe_request(void) {
+static bool test_probe_with_ssid(void) {
     GuardianEvent ev;
-    const char* line = "Probe: SSID: NETGEAR_5G_Guest SRC: A4:83:E7:11:22:33 RSSI: -42";
-    bool ok = marauder_parse_line(line, &ev, "NETGEAR_5G_Guest");
+    const char* line = "-45 Ch: 6 Client: A4:83:E7:11:22:33 Requesting: NETGEAR_5G_Guest";
+    bool ok = marauder_parse_line(line, &ev, NULL);
     CHECK(ok);
-    CHECK(ev.type == GuardianEventTypeProbeDirected);
+    CHECK(ev.type == GuardianEventTypeProbeBroadcast);  // no honeypot match
     CHECK(strcmp(ev.ssid, "NETGEAR_5G_Guest") == 0);
     CHECK(ev.src_mac[0] == 0xA4);
     CHECK(ev.src_mac[1] == 0x83);
@@ -99,24 +52,70 @@ static bool test_parse_probe_request(void) {
     CHECK(ev.src_mac[3] == 0x11);
     CHECK(ev.src_mac[4] == 0x22);
     CHECK(ev.src_mac[5] == 0x33);
-    CHECK(ev.rssi == -42);
+    CHECK(ev.rssi == -45);
+    CHECK(ev.channel == 6);
     return true;
 }
 
-static bool test_parse_probe_broadcast(void) {
+static bool test_probe_directed_honeypot_match(void) {
     GuardianEvent ev;
-    /* Empty SSID => broadcast */
-    const char* line = "Probe: SSID:  SRC: B4:A9:FC:00:11:22 RSSI: -80";
+    const char* line = "-42 Ch: 11 Client: B4:A9:FC:00:11:22 Requesting: MyHoneypot";
+    bool ok = marauder_parse_line(line, &ev, "MyHoneypot");
+    CHECK(ok);
+    CHECK(ev.type == GuardianEventTypeProbeDirected);  // matches honeypot SSID
+    CHECK(strcmp(ev.ssid, "MyHoneypot") == 0);
+    CHECK(ev.src_mac[0] == 0xB4);
+    CHECK(ev.rssi == -42);
+    CHECK(ev.channel == 11);
+    return true;
+}
+
+static bool test_probe_no_ssid(void) {
+    GuardianEvent ev;
+    // Some probe lines may have no "Requesting:" field
+    const char* line = "-80 Ch: 1 Client: B4:A9:FC:00:11:22";
     bool ok = marauder_parse_line(line, &ev, "MyHoneypot");
     CHECK(ok);
     CHECK(ev.type == GuardianEventTypeProbeBroadcast);
-    CHECK(ev.ssid[0] == '\0' || strcmp(ev.ssid, "") == 0);
+    CHECK(ev.ssid[0] == '\0');
+    CHECK(ev.src_mac[0] == 0xB4);
     return true;
 }
 
-static bool test_parse_deauth(void) {
+static bool test_probe_ssid_no_honeypot_match(void) {
     GuardianEvent ev;
-    const char* line = "Deauth: SRC: A4:83:E7:11:22:33 DST: FF:FF:FF:FF:FF:FF RSSI: -40 Ch: 6";
+    const char* line = "-55 Ch: 3 Client: 11:22:33:44:55:66 Requesting: SomeOtherNet";
+    bool ok = marauder_parse_line(line, &ev, "MyHoneypot");
+    CHECK(ok);
+    CHECK(ev.type == GuardianEventTypeProbeBroadcast);  // doesn't match honeypot
+    CHECK(strcmp(ev.ssid, "SomeOtherNet") == 0);
+    return true;
+}
+
+static bool test_probe_null_honeypot(void) {
+    GuardianEvent ev;
+    const char* line = "-60 Ch: 6 Client: AA:BB:CC:DD:EE:FF Requesting: TestNet";
+    bool ok = marauder_parse_line(line, &ev, NULL);
+    CHECK(ok);
+    CHECK(ev.type == GuardianEventTypeProbeBroadcast);
+    CHECK(strcmp(ev.ssid, "TestNet") == 0);
+    return true;
+}
+
+static bool test_probe_empty_honeypot(void) {
+    GuardianEvent ev;
+    const char* line = "-60 Ch: 6 Client: AA:BB:CC:DD:EE:FF Requesting: TestNet";
+    bool ok = marauder_parse_line(line, &ev, "");
+    CHECK(ok);
+    CHECK(ev.type == GuardianEventTypeProbeBroadcast);
+    return true;
+}
+
+// ── Deauth tests ──────────────────────────────────────────────────────────────
+
+static bool test_deauth_basic(void) {
+    GuardianEvent ev;
+    const char* line = "-40 Ch: 6 A4:83:E7:11:22:33 -> FF:FF:FF:FF:FF:FF";
     bool ok = marauder_parse_line(line, &ev, NULL);
     CHECK(ok);
     CHECK(ev.type == GuardianEventTypeDeauth);
@@ -129,35 +128,88 @@ static bool test_parse_deauth(void) {
     return true;
 }
 
-static bool test_parse_beacon(void) {
+static bool test_deauth_unicast(void) {
     GuardianEvent ev;
-    const char* line = "Beacon: SSID: CoffeeShop BSSID: DE:AD:BE:EF:00:01 Ch: 11 RSSI: -70";
+    const char* line = "-55 Ch: 11 DE:AD:BE:EF:00:01 -> 11:22:33:44:55:66";
     bool ok = marauder_parse_line(line, &ev, NULL);
     CHECK(ok);
-    CHECK(ev.type == GuardianEventTypeBeacon);
-    CHECK(strcmp(ev.ssid, "CoffeeShop") == 0);
+    CHECK(ev.type == GuardianEventTypeDeauth);
     CHECK(ev.src_mac[0] == 0xDE);
-    CHECK(ev.src_mac[1] == 0xAD);
-    CHECK(ev.src_mac[2] == 0xBE);
-    CHECK(ev.src_mac[3] == 0xEF);
-    CHECK(ev.src_mac[4] == 0x00);
-    CHECK(ev.src_mac[5] == 0x01);
+    CHECK(ev.dst_mac[0] == 0x11);
+    CHECK(ev.dst_mac[5] == 0x66);
     CHECK(ev.channel == 11);
-    CHECK(ev.rssi == -70);
     return true;
 }
 
-static bool test_parse_pwnagotchi(void) {
+// ── Pwnagotchi tests ──────────────────────────────────────────────────────────
+
+static bool test_pwnagotchi(void) {
     GuardianEvent ev;
-    const char* line = "Pwnagotchi: pwn-01 RSSI: -35 Ch: 1";
+    const char* line = "Pwnagotchi beacon detected!";
     bool ok = marauder_parse_line(line, &ev, NULL);
     CHECK(ok);
     CHECK(ev.type == GuardianEventTypePwnagotchi);
-    CHECK(strcmp(ev.ssid, "pwn-01") == 0);
-    CHECK(ev.rssi == -35);
+    CHECK(strcmp(ev.ssid, "Pwnagotchi") == 0);
+    return true;
+}
+
+static bool test_pwnagotchi_partial_match(void) {
+    GuardianEvent ev;
+    // Any line starting with "Pwnagotchi" should match
+    const char* line = "Pwnagotchi detected nearby";
+    bool ok = marauder_parse_line(line, &ev, NULL);
+    CHECK(ok);
+    CHECK(ev.type == GuardianEventTypePwnagotchi);
+    return true;
+}
+
+// ── Beacon / Evil Twin tests ──────────────────────────────────────────────
+
+static bool test_beacon_basic(void) {
+    GuardianEvent ev;
+    const char* line = "-55 Ch: 1 A4:83:E7:11:22:33 ESSID: SomeNetwork";
+    bool ok = marauder_parse_line(line, &ev, NULL);
+    CHECK(ok);
+    CHECK(ev.type == GuardianEventTypeBeacon);
+    CHECK(strcmp(ev.ssid, "SomeNetwork") == 0);
+    CHECK(ev.src_mac[0] == 0xA4);
+    CHECK(ev.rssi == -55);
     CHECK(ev.channel == 1);
     return true;
 }
+
+static bool test_beacon_evil_twin(void) {
+    GuardianEvent ev;
+    const char* line = "-40 Ch: 6 DE:AD:BE:EF:00:01 ESSID: MyHoneypot";
+    bool ok = marauder_parse_line(line, &ev, "MyHoneypot");
+    CHECK(ok);
+    CHECK(ev.type == GuardianEventTypeEvilTwin);
+    CHECK(strcmp(ev.ssid, "MyHoneypot") == 0);
+    CHECK(ev.src_mac[0] == 0xDE);
+    CHECK(ev.rssi == -40);
+    return true;
+}
+
+static bool test_beacon_not_evil_twin(void) {
+    GuardianEvent ev;
+    const char* line = "-50 Ch: 11 AA:BB:CC:DD:EE:FF ESSID: OtherNetwork";
+    bool ok = marauder_parse_line(line, &ev, "MyHoneypot");
+    CHECK(ok);
+    CHECK(ev.type == GuardianEventTypeBeacon);  // Different SSID, not evil twin
+    CHECK(strcmp(ev.ssid, "OtherNetwork") == 0);
+    return true;
+}
+
+static bool test_beacon_no_honeypot(void) {
+    GuardianEvent ev;
+    const char* line = "-60 Ch: 3 11:22:33:44:55:66 ESSID: TestNet";
+    bool ok = marauder_parse_line(line, &ev, NULL);
+    CHECK(ok);
+    CHECK(ev.type == GuardianEventTypeBeacon);  // No honeypot → always beacon
+    return true;
+}
+
+// ── Rejection tests ───────────────────────────────────────────────────────────
 
 static bool test_ignore_non_event_lines(void) {
     GuardianEvent ev;
@@ -165,30 +217,74 @@ static bool test_ignore_non_event_lines(void) {
     CHECK(!marauder_parse_line("Sniffing...", &ev, NULL));
     CHECK(!marauder_parse_line("", &ev, NULL));
     CHECK(!marauder_parse_line("Stopping...", &ev, NULL));
+    CHECK(!marauder_parse_line("Started WiFi Scan", &ev, NULL));
     return true;
 }
 
+static bool test_null_inputs(void) {
+    GuardianEvent ev;
+    CHECK(!marauder_parse_line(NULL, &ev, NULL));
+    CHECK(!marauder_parse_line("test", NULL, NULL));
+    return true;
+}
+
+// ── Raw line preservation ─────────────────────────────────────────────────────
+
 static bool test_raw_line_preserved(void) {
     GuardianEvent ev;
-    const char* line = "Probe: SSID: TestNet SRC: 11:22:33:44:55:66 RSSI: -55";
+    const char* line = "-55 Ch: 6 Client: 11:22:33:44:55:66 Requesting: TestNet";
     bool ok = marauder_parse_line(line, &ev, NULL);
     CHECK(ok);
     CHECK(strncmp(ev.raw, line, sizeof(ev.raw) - 1) == 0);
     return true;
 }
 
+// ── Lowercase MAC handling ────────────────────────────────────────────────────
+
+static bool test_lowercase_mac(void) {
+    GuardianEvent ev;
+    const char* line = "-45 Ch: 6 Client: a4:83:e7:11:22:33 Requesting: TestNet";
+    bool ok = marauder_parse_line(line, &ev, NULL);
+    CHECK(ok);
+    CHECK(ev.src_mac[0] == 0xA4);
+    CHECK(ev.src_mac[2] == 0xE7);
+    return true;
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 int main(void) {
-    printf("=== Marauder Parser Tests ===\n");
+    printf("=== Marauder Parser Tests (v1.11.0 format) ===\n\n");
 
-    RUN_TEST(test_parse_probe_request);
-    RUN_TEST(test_parse_probe_broadcast);
-    RUN_TEST(test_parse_deauth);
-    RUN_TEST(test_parse_beacon);
-    RUN_TEST(test_parse_pwnagotchi);
+    // Probe tests
+    RUN_TEST(test_probe_with_ssid);
+    RUN_TEST(test_probe_directed_honeypot_match);
+    RUN_TEST(test_probe_no_ssid);
+    RUN_TEST(test_probe_ssid_no_honeypot_match);
+    RUN_TEST(test_probe_null_honeypot);
+    RUN_TEST(test_probe_empty_honeypot);
+
+    // Deauth tests
+    RUN_TEST(test_deauth_basic);
+    RUN_TEST(test_deauth_unicast);
+
+    // Pwnagotchi tests
+    RUN_TEST(test_pwnagotchi);
+    RUN_TEST(test_pwnagotchi_partial_match);
+
+    // Beacon / Evil Twin tests
+    RUN_TEST(test_beacon_basic);
+    RUN_TEST(test_beacon_evil_twin);
+    RUN_TEST(test_beacon_not_evil_twin);
+    RUN_TEST(test_beacon_no_honeypot);
+
+    // Rejection tests
     RUN_TEST(test_ignore_non_event_lines);
+    RUN_TEST(test_null_inputs);
+
+    // Other
     RUN_TEST(test_raw_line_preserved);
+    RUN_TEST(test_lowercase_mac);
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

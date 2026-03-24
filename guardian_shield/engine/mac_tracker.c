@@ -16,6 +16,10 @@ void mac_tracker_free(MacTracker* tracker) {
     free(tracker);
 }
 
+void mac_tracker_reset(MacTracker* tracker) {
+    memset(tracker->entries, 0, sizeof(tracker->entries));
+}
+
 static bool mac_equal(const uint8_t a[6], const uint8_t b[6]) {
     return memcmp(a, b, 6) == 0;
 }
@@ -159,4 +163,12 @@ bool mac_tracker_has_cross_type(MacTracker* tracker, const uint8_t mac[6]) {
     MacTrackerEntry* entry = mac_tracker_get_entry(tracker, mac);
     if(!entry) return false;
     return (entry->type_flags & (entry->type_flags - 1)) != 0;
+}
+
+uint32_t mac_tracker_get_unique_count(MacTracker* tracker) {
+    uint32_t count = 0;
+    for(int i = 0; i < MAC_TRACKER_MAX_ENTRIES; i++) {
+        if(tracker->entries[i].active) count++;
+    }
+    return count;
 }

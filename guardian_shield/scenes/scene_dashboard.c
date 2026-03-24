@@ -1,27 +1,49 @@
 #include "guardian_shield.h"
 #include "uart/uart_manager.h"
+#include "subghz/subghz_monitor.h"
+#include "ble/ble_scanner.h"
 #include "engine/alert_engine.h"
 #include "engine/mac_tracker.h"
 #include "engine/threat_scorer.h"
+#include "engine/baseline.h"
 #include "logging/event_logger.h"
 #include "config/config_manager.h"
 
 #include <gui/view.h>
 #include <furi.h>
 
-// ── Dashboard model ───────────────────────────────────────────────────────────
+// ── Constants ────────────────────────────────────────────────────────────────
 
 #define DASHBOARD_MAX_EVENTS 8
+#define REFRESH_INTERVAL_MS  200
+#define CUSTOM_EVENT_REFRESH 1
+
+// ── Dashboard model ───────────────────────────────────────────────────────────
 
 typedef struct {
-    char lines[DASHBOARD_MAX_EVENTS][48]; // Pre-formatted display lines
+    char lines[DASHBOARD_MAX_EVENTS][48];
     uint8_t line_count;
     uint8_t scroll_pos;
     uint32_t event_count;
     uint32_t unique_macs;
     uint16_t max_score;
     UartHealthStatus health;
+    uint32_t baseline_remaining_sec;  // 0 = learning done
 } DashboardModel;
+
+// ── Refresh timer ─────────────────────────────────────────────────────────────
+
+// NOTE: refresh_timer, model_allocated, log_session_started are scene-local
+// statics. Safe because: the dashboard scene can only be entered from the
+// main thread, and on_exit always cleans up before any re-entry.
+static FuriTimer* refresh_timer = NULL;
+static bool model_allocated = false;
+static bool log_session_started = false;
+
+static void refresh_timer_callback(void* context) {
+    GuardianApp* app = context;
+    view_dispatcher_send_custom_event(app->view_dispatcher, CUSTOM_EVENT_REFRESH);
+}
 
 // ── Severity label helpers ────────────────────────────────────────────────────
 
@@ -43,6 +65,12 @@ static const char* event_type_tag(GuardianEventType type) {
     case GuardianEventTypeProbeScan:      return "SCN";
     case GuardianEventTypeDeauth:         return "DAT";
     case GuardianEventTypePwnagotchi:     return "PWN";
+    case GuardianEventTypeEvilTwin:      return "ETW";
+    case GuardianEventTypeRfSignal:       return "RFS";
+    case GuardianEventTypeRfJamming:      return "JAM";
+    case GuardianEventTypeBleDevice:      return "BLE";
+    case GuardianEventTypeBleAirTag:      return "TAG";
+    case GuardianEventTypeBleSpam:        return "BSP";
     default:                              return "UNK";
     }
 }
@@ -55,19 +83,24 @@ static void dashboard_draw_callback(Canvas* canvas, void* model_ptr) {
     canvas_clear(canvas);
     canvas_set_font(canvas, FontSecondary);
 
-    // Status bar line (y=8 baseline)
+    // Status bar (y=8)
     const char* esp_status = (m->health == UartHealthOk) ? "ESP:OK" : "ESP:ERR";
     canvas_draw_str(canvas, 0, 8, esp_status);
 
-    char stats_buf[24];
-    snprintf(stats_buf, sizeof(stats_buf), "Ev:%lu Sc:%u",
-             (unsigned long)m->event_count, (unsigned)m->max_score);
+    char stats_buf[32];
+    if(m->baseline_remaining_sec > 0) {
+        snprintf(stats_buf, sizeof(stats_buf), "LEARN:%lus",
+                 (unsigned long)m->baseline_remaining_sec);
+    } else {
+        snprintf(stats_buf, sizeof(stats_buf), "Ev:%lu Sc:%u",
+                 (unsigned long)m->event_count, (unsigned)m->max_score);
+    }
     canvas_draw_str(canvas, 50, 8, stats_buf);
 
     // Separator
     canvas_draw_line(canvas, 0, 10, 127, 10);
 
-    // MAC + event count line (y=19)
+    // MAC + event summary (y=19)
     char mac_buf[28];
     snprintf(mac_buf, sizeof(mac_buf), "MACs:%lu  Events:%lu",
              (unsigned long)m->unique_macs, (unsigned long)m->event_count);
@@ -76,7 +109,7 @@ static void dashboard_draw_callback(Canvas* canvas, void* model_ptr) {
     // Separator
     canvas_draw_line(canvas, 0, 21, 127, 21);
 
-    // Event feed: display up to 5 lines (newest first, respecting scroll_pos)
+    // Event feed: up to 5 lines (newest first, respecting scroll)
     for(uint8_t i = 0; i < 5; i++) {
         int16_t idx = (int16_t)m->line_count - 1 - (int16_t)m->scroll_pos - (int16_t)i;
         if(idx < 0) break;
@@ -95,9 +128,9 @@ static bool dashboard_input_callback(InputEvent* event, void* context) {
         return false;
     }
 
+    // Let ViewDispatcher handle Back via navigation callback
     if(event->key == InputKeyBack) {
-        scene_manager_previous_scene(app->scene_manager);
-        return true;
+        return false;
     }
 
     if(event->key == InputKeyUp || event->key == InputKeyDown) {
@@ -124,59 +157,55 @@ static bool dashboard_input_callback(InputEvent* event, void* context) {
 }
 
 // ── UART event callback (called from worker thread) ───────────────────────────
+// NEVER touches the view. Pushes to app-level event queue only.
 
 static void dashboard_uart_event_callback(GuardianEvent* event, void* context) {
     GuardianApp* app = context;
 
-    // 1. Update MAC tracker — may promote type to PROBE_SCAN
-    mac_tracker_update(app->mac_tracker, event);
+    // Skip raw/unparsed lines
+    if(event->type == GuardianEventTypeCount) {
+        return;
+    }
 
-    // 2. Set timestamp
+    // Process through engine (app-private data, no view access)
+    mac_tracker_update(app->mac_tracker, event);
     event->timestamp = furi_get_tick();
 
-    // 3. Score the event
-    threat_scorer_score(event, app->mac_tracker, app->whitelist);
+    // Learn during baseline phase
+    if(baseline_is_learning(app->baseline)) {
+        baseline_learn(app->baseline, event);
+    }
 
-    // 4. Fire alerts
-    alert_engine_fire(app->alert_engine, event, &app->config.alerts);
+    threat_scorer_score(event, app->mac_tracker, app->whitelist, app->baseline);
 
-    // 5. Log to NDJSON
-    event_logger_log_event(app->event_logger, event);
+    // Push to queue — non-blocking, drops if full
+    furi_message_queue_put(app->event_queue, event, 0);
+}
 
-    // 6. Update dashboard model (thread-safe via ViewModelTypeLocking)
-    with_view_model(
-        app->dashboard_view,
-        DashboardModel* m,
-        {
-            char line[48];
-            snprintf(
-                line,
-                sizeof(line),
-                "[%s] %s %02X:%02X:%02X:%02X:%02X:%02X %d",
-                severity_tag(event->severity),
-                event_type_tag(event->type),
-                event->src_mac[0], event->src_mac[1], event->src_mac[2],
-                event->src_mac[3], event->src_mac[4], event->src_mac[5],
-                (int)event->rssi);
+// ── Sub-GHz event callback (called from monitor worker thread) ────────────────
+// NEVER touches the view. Pushes to app-level event queue only.
 
-            if(m->line_count < DASHBOARD_MAX_EVENTS) {
-                memcpy(m->lines[m->line_count], line, sizeof(m->lines[0]));
-                m->line_count++;
-            } else {
-                memmove(m->lines[0], m->lines[1], sizeof(m->lines[0]) * (DASHBOARD_MAX_EVENTS - 1));
-                memcpy(m->lines[DASHBOARD_MAX_EVENTS - 1], line, sizeof(m->lines[0]));
-            }
+static void dashboard_subghz_event_callback(GuardianEvent* event, void* context) {
+    GuardianApp* app = context;
 
-            m->event_count++;
-            if(event->score > m->max_score) {
-                m->max_score = event->score;
-            }
-            m->health = uart_manager_get_health(app->uart_manager);
-        },
-        true);
+    event->timestamp = furi_get_tick();
+    threat_scorer_score(event, app->mac_tracker, app->whitelist, app->baseline);
 
-    // 7. Increment global counter
-    app->event_count++;
+    // Push to queue — non-blocking, drops if full
+    furi_message_queue_put(app->event_queue, event, 0);
+}
+
+// ── BLE event callback (called from scanner worker thread) ────────────────────
+// NEVER touches the view. Pushes to app-level event queue only.
+
+static void dashboard_ble_event_callback(GuardianEvent* event, void* context) {
+    GuardianApp* app = context;
+
+    event->timestamp = furi_get_tick();
+    threat_scorer_score(event, app->mac_tracker, app->whitelist, app->baseline);
+
+    // Push to queue — non-blocking, drops if full
+    furi_message_queue_put(app->event_queue, event, 0);
 }
 
 // ── Scene handlers ────────────────────────────────────────────────────────────
@@ -184,12 +213,16 @@ static void dashboard_uart_event_callback(GuardianEvent* event, void* context) {
 void guardian_scene_dashboard_on_enter(void* context) {
     GuardianApp* app = context;
 
-    // Allocate the custom view
-    app->dashboard_view = view_alloc();
+    // Configure the app-level view
     view_set_context(app->dashboard_view, app);
     view_set_draw_callback(app->dashboard_view, dashboard_draw_callback);
     view_set_input_callback(app->dashboard_view, dashboard_input_callback);
-    view_allocate_model(app->dashboard_view, ViewModelTypeLocking, sizeof(DashboardModel));
+
+    // Allocate model only once (view persists for app lifetime)
+    if(!model_allocated) {
+        view_allocate_model(app->dashboard_view, ViewModelTypeLocking, sizeof(DashboardModel));
+        model_allocated = true;
+    }
 
     // Zero-initialise model
     with_view_model(
@@ -201,12 +234,7 @@ void guardian_scene_dashboard_on_enter(void* context) {
         },
         false);
 
-    // Register with view dispatcher
-    view_dispatcher_add_view(app->view_dispatcher, GuardianViewDashboard, app->dashboard_view);
-
-    // Configure UART
-    uart_manager_set_event_callback(app->uart_manager, dashboard_uart_event_callback, app);
-
+    // Configure scanning
     if(app->config.honeypot.ssid[0] != '\0') {
         uart_manager_set_honeypot_ssid(app->uart_manager, app->config.honeypot.ssid);
     }
@@ -218,12 +246,30 @@ void guardian_scene_dashboard_on_enter(void* context) {
         app->config.honeypot.sniff_beacons,
         app->config.honeypot.detect_pwnagotchi);
 
-    // Start UART (powers on ESP32, starts serial)
-    uart_manager_start(app->uart_manager);
-    uart_manager_start_cycling(app->uart_manager);
+    // Reset state from previous session
+    mac_tracker_reset(app->mac_tracker);
+    baseline_start_learning(app->baseline);
+    GuardianEvent drain;
+    while(furi_message_queue_get(app->event_queue, &drain, 0) == FuriStatusOk) {}
 
-    // Start logging session
-    event_logger_start_session(app->event_logger);
+    // Register callbacks — worker threads deliver events to queue
+    uart_manager_set_event_callback(app->uart_manager, dashboard_uart_event_callback, app);
+    subghz_monitor_set_event_callback(app->subghz_monitor, dashboard_subghz_event_callback, app);
+    ble_scanner_set_event_callback(app->ble_scanner, dashboard_ble_event_callback, app);
+
+    // Start honeypot AP broadcast if enabled
+    if(app->config.honeypot.broadcast && app->config.honeypot.ssid[0] != '\0') {
+        uart_manager_start_honeypot_ap(app->uart_manager, app->config.honeypot.ssid);
+    }
+
+    // Start scanning (UART + Sub-GHz already running at app level)
+    uart_manager_start_cycling(app->uart_manager);
+    subghz_monitor_start_scanning(app->subghz_monitor);
+    ble_scanner_start_scanning(app->ble_scanner);
+
+    // Start refresh timer — drains queue and redraws every 200ms
+    refresh_timer = furi_timer_alloc(refresh_timer_callback, FuriTimerTypePeriodic, app);
+    furi_timer_start(refresh_timer, REFRESH_INTERVAL_MS);
 
     // Reset runtime counters
     app->monitoring_active   = true;
@@ -236,35 +282,150 @@ void guardian_scene_dashboard_on_enter(void* context) {
 }
 
 bool guardian_scene_dashboard_on_event(void* context, SceneManagerEvent event) {
-    UNUSED(context);
-    UNUSED(event);
+    GuardianApp* app = context;
+
+    if(event.type == SceneManagerEventTypeCustom && event.event == CUSTOM_EVENT_REFRESH) {
+        // Auto-stop baseline learning after timeout
+        if(app->baseline && baseline_is_learning(app->baseline) &&
+           baseline_learning_remaining_sec(app->baseline) == 0) {
+            baseline_stop_learning(app->baseline);
+        }
+
+        // Update baseline countdown in model
+        with_view_model(
+            app->dashboard_view, DashboardModel* m, {
+                m->baseline_remaining_sec = baseline_learning_remaining_sec(app->baseline);
+            }, false);
+
+        // Drain event queue and update model — all on main thread
+        GuardianEvent ev;
+        bool any_events = false;
+        GuardianSeverity max_sev = GuardianSeverityNone;
+
+        while(furi_message_queue_get(app->event_queue, &ev, 0) == FuriStatusOk) {
+            any_events = true;
+
+            // Log to SD — deferred start so it doesn't race with UART init
+            if(!log_session_started) {
+                event_logger_start_session(app->event_logger);
+                log_session_started = true;
+            }
+            event_logger_log_event(app->event_logger, &ev);
+
+            with_view_model(
+                app->dashboard_view,
+                DashboardModel* m,
+                {
+                    char line[48];
+                    if(ev.type == GuardianEventTypeRfSignal ||
+                       ev.type == GuardianEventTypeRfJamming) {
+                        // Sub-GHz: show frequency instead of MAC
+                        snprintf(
+                            line, sizeof(line), "[%s] %s %d.%dMHz %ddBm",
+                            severity_tag(ev.severity),
+                            event_type_tag(ev.type),
+                            (int)(ev.frequency / 1000000),
+                            (int)((ev.frequency % 1000000) / 100000),
+                            (int)ev.rssi);
+                    } else if(ev.type == GuardianEventTypeBleDevice ||
+                              ev.type == GuardianEventTypeBleAirTag ||
+                              ev.type == GuardianEventTypeBleSpam) {
+                        // BLE: show channel and RSSI
+                        snprintf(
+                            line, sizeof(line), "[%s] %s %s %ddBm",
+                            severity_tag(ev.severity),
+                            event_type_tag(ev.type),
+                            ev.ssid,
+                            (int)ev.rssi);
+                    } else {
+                        // WiFi: show MAC address
+                        snprintf(
+                            line, sizeof(line),
+                            "[%s] %s %02X:%02X:%02X:%02X:%02X:%02X %d",
+                            severity_tag(ev.severity),
+                            event_type_tag(ev.type),
+                            ev.src_mac[0], ev.src_mac[1], ev.src_mac[2],
+                            ev.src_mac[3], ev.src_mac[4], ev.src_mac[5],
+                            (int)ev.rssi);
+                    }
+
+                    if(m->line_count < DASHBOARD_MAX_EVENTS) {
+                        memcpy(m->lines[m->line_count], line, sizeof(m->lines[0]));
+                        m->line_count++;
+                    } else {
+                        memmove(m->lines[0], m->lines[1],
+                                sizeof(m->lines[0]) * (DASHBOARD_MAX_EVENTS - 1));
+                        memcpy(m->lines[DASHBOARD_MAX_EVENTS - 1], line, sizeof(m->lines[0]));
+                    }
+
+                    m->event_count++;
+                    m->health = UartHealthOk;
+
+                    if(ev.severity > max_sev) {
+                        max_sev = ev.severity;
+                    }
+                    if(ev.score > m->max_score) {
+                        m->max_score = ev.score;
+                    }
+                    m->unique_macs = mac_tracker_get_unique_count(app->mac_tracker);
+                },
+                false);  // batch: don't redraw per event
+        }
+
+        // Single redraw for all events this cycle
+        if(any_events) {
+            with_view_model(
+                app->dashboard_view, DashboardModel* m, { UNUSED(m); }, true);
+        }
+
+        // Fire alert for highest severity this cycle
+        if(max_sev > GuardianSeverityNone) {
+            GuardianEvent alert_ev = {0};
+            alert_ev.severity = max_sev;
+            alert_engine_fire(app->alert_engine, &alert_ev, &app->config.alerts);
+        }
+
+        return true;
+    }
+
+    // Don't handle Back — let navigation callback pop scene naturally
     return false;
 }
 
 void guardian_scene_dashboard_on_exit(void* context) {
     GuardianApp* app = context;
-
     app->monitoring_active = false;
 
-    // Stop UART (sends stopscan, powers off ESP32)
-    uart_manager_stop(app->uart_manager);
-
-    // Clear callback before view is freed to avoid dangling pointer
-    uart_manager_set_event_callback(app->uart_manager, NULL, NULL);
-
-    // End logger session with summary stats
-    uint32_t duration_sec = 0;
-    if(app->session_start_tick != 0) {
-        duration_sec = (furi_get_tick() - app->session_start_tick) / 1000;
+    // 1. Stop refresh timer — no more custom events
+    if(refresh_timer) {
+        furi_timer_stop(refresh_timer);
+        furi_timer_free(refresh_timer);
+        refresh_timer = NULL;
     }
-    event_logger_end_session(
-        app->event_logger,
-        app->event_count,
-        app->unique_mac_count,
-        duration_sec);
 
-    // Remove view from dispatcher and free
-    view_dispatcher_remove_view(app->view_dispatcher, GuardianViewDashboard);
-    view_free(app->dashboard_view);
-    app->dashboard_view = NULL;
+    // 2. Clear callbacks — workers discard further data
+    uart_manager_set_event_callback(app->uart_manager, NULL, NULL);
+    subghz_monitor_set_event_callback(app->subghz_monitor, NULL, NULL);
+    ble_scanner_set_event_callback(app->ble_scanner, NULL, NULL);
+
+    // 3. Stop scanning (UART + Sub-GHz stay alive for app lifetime)
+    uart_manager_stop_scanning(app->uart_manager);
+    subghz_monitor_stop_scanning(app->subghz_monitor);
+    ble_scanner_stop_scanning(app->ble_scanner);
+
+    // 4. End log session
+    if(log_session_started) {
+        uint32_t duration_sec = 0;
+        if(app->session_start_tick != 0) {
+            duration_sec = (furi_get_tick() - app->session_start_tick) / 1000;
+        }
+        event_logger_end_session(
+            app->event_logger,
+            app->event_count,
+            mac_tracker_get_unique_count(app->mac_tracker),
+            duration_sec);
+        log_session_started = false;
+    }
+
+    // View is NOT freed here — it's app-level, freed in guardian_app_free
 }

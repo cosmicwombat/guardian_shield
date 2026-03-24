@@ -33,7 +33,9 @@ typedef struct MacTracker MacTracker;
 
 MacTracker* mac_tracker_alloc(void);
 void mac_tracker_free(MacTracker* tracker);
+void mac_tracker_reset(MacTracker* tracker);
 void mac_tracker_update(MacTracker* tracker, GuardianEvent* event);
 MacTrackerEntry* mac_tracker_get_entry(MacTracker* tracker, const uint8_t mac[6]);
 uint32_t mac_tracker_get_repeat_count(MacTracker* tracker, const uint8_t mac[6], uint32_t now);
 bool mac_tracker_has_cross_type(MacTracker* tracker, const uint8_t mac[6]);
+uint32_t mac_tracker_get_unique_count(MacTracker* tracker);

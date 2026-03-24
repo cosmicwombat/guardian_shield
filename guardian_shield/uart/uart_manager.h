@@ -12,12 +12,17 @@ void uart_manager_set_event_callback(UartManager* mgr, UartEventCallback cb, voi
 void uart_manager_set_honeypot_ssid(UartManager* mgr, const char* ssid);
 void uart_manager_start(UartManager* mgr);
 void uart_manager_stop(UartManager* mgr);
+void uart_manager_stop_scanning(UartManager* mgr);  // Scene-level: stop scan, keep UART alive
 void uart_manager_send_command(UartManager* mgr, const char* cmd);
 void uart_manager_configure_cycling(UartManager* mgr,
                                      bool sniff_probes, bool sniff_deauths,
                                      bool sniff_beacons, bool detect_pwnagotchi);
 void uart_manager_start_cycling(UartManager* mgr);
 void uart_manager_pin_mode(UartManager* mgr, uint32_t duration_ms);
+
+// Honeypot AP: broadcast a fake AP beacon with the given SSID
+void uart_manager_start_honeypot_ap(UartManager* mgr, const char* ssid);
+void uart_manager_stop_honeypot_ap(UartManager* mgr);
 
 typedef enum {
     UartHealthOk,

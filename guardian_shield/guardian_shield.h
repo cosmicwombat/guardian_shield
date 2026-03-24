@@ -18,12 +18,22 @@
 // ── Event types ──────────────────────────────────────────────────────────────
 
 typedef enum {
+    // WiFi (ESP32 Marauder)
     GuardianEventTypeBeacon = 0,
     GuardianEventTypeProbeBroadcast,
     GuardianEventTypeProbeDirected,
     GuardianEventTypeProbeScan,
     GuardianEventTypeDeauth,
     GuardianEventTypePwnagotchi,
+    GuardianEventTypeEvilTwin,
+    // Sub-GHz (CC1101)
+    GuardianEventTypeRfSignal,
+    GuardianEventTypeRfJamming,
+    // BLE (STM32WB — custom firmware required)
+    GuardianEventTypeBleDevice,
+    GuardianEventTypeBleAirTag,
+    GuardianEventTypeBleSpam,
+    // System
     GuardianEventTypeConnectionLost,
     GuardianEventTypeSessionSummary,
     GuardianEventTypeCount,
@@ -53,6 +63,8 @@ typedef struct {
     char ssid[33];
     uint8_t channel;
     uint8_t dst_mac[6];
+    uint32_t frequency;    // Sub-GHz frequency in Hz (e.g., 433920000)
+    char ble_name[16];     // BLE device short name
     char raw[128];
 } GuardianEvent;
 
@@ -117,6 +129,9 @@ typedef struct UartManager UartManager;
 typedef struct AlertEngine AlertEngine;
 typedef struct EventLogger EventLogger;
 typedef struct MacTracker MacTracker;
+typedef struct SubGhzMonitor SubGhzMonitor;
+typedef struct BleScanner BleScanner;
+typedef struct Baseline Baseline;
 
 // Forward declaration — full definition in config/config_manager.h
 struct Whitelist;
@@ -145,10 +160,16 @@ typedef struct {
 
     // Modules
     UartManager* uart_manager;
+    SubGhzMonitor* subghz_monitor;
+    BleScanner* ble_scanner;
     AlertEngine* alert_engine;
     EventLogger* event_logger;
     MacTracker* mac_tracker;
     struct Whitelist* whitelist;
+    Baseline* baseline;
+
+    // Event queue — worker pushes parsed events, main thread drains on refresh
+    FuriMessageQueue* event_queue;
 
     // Runtime state
     bool monitoring_active;
