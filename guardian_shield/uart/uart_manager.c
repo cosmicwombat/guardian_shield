@@ -8,6 +8,7 @@
 #define RX_BUF_SIZE 1024
 #define LINE_BUF_SIZE 256
 #define CYCLE_INTERVAL_MS 30000
+#define HONEYPOT_BURST_MS  5000  // Short beacon burst, then back to sniffing
 #define HEALTH_TIMEOUT_MS 30000
 
 typedef enum {
@@ -47,7 +48,6 @@ struct UartManager {
 
     // Honeypot AP broadcast
     bool honeypot_broadcast;
-    bool honeypot_phase;  // false = sniff, true = beacon burst
 
     // Lifecycle
     bool running;  // true after start(), false after stop()
@@ -144,21 +144,23 @@ static int32_t uart_worker(void* context) {
                 uart_tx(mgr, "stopscan");
                 furi_delay_ms(200);
 
-                // Interleave honeypot beacon with sniffing
-                if(mgr->honeypot_broadcast && !mgr->honeypot_phase) {
-                    // Beacon burst phase: broadcast honeypot SSID for one cycle
+                // Short honeypot beacon burst before each sniff cycle
+                // This keeps the SSID visible while maximizing sniff time
+                if(mgr->honeypot_broadcast && mgr->honeypot_ssid[0] != '\0') {
                     char cmd[64];
                     snprintf(cmd, sizeof(cmd), "ssid -a -n %s", mgr->honeypot_ssid);
                     uart_tx(mgr, cmd);
                     furi_delay_ms(100);
                     uart_tx(mgr, "attack -t beacon -l");
-                    mgr->honeypot_phase = true;
-                } else {
-                    // Normal sniff phase
-                    mgr->honeypot_phase = false;
-                    mgr->current_mode = next_enabled_mode(mgr, mgr->current_mode);
-                    uart_tx(mgr, sniff_commands[mgr->current_mode]);
+                    // Broadcast for a short burst, then stop and sniff
+                    furi_delay_ms(HONEYPOT_BURST_MS);
+                    uart_tx(mgr, "stopscan");
+                    furi_delay_ms(200);
                 }
+
+                // Always resume sniffing after beacon burst
+                mgr->current_mode = next_enabled_mode(mgr, mgr->current_mode);
+                uart_tx(mgr, sniff_commands[mgr->current_mode]);
             }
         }
 
@@ -337,10 +339,8 @@ void uart_manager_start_honeypot_ap(UartManager* mgr, const char* ssid) {
     if(!ssid || ssid[0] == '\0') return;
     // Just set the flag — cycling handler interleaves beacon bursts
     mgr->honeypot_broadcast = true;
-    mgr->honeypot_phase = false;
 }
 
 void uart_manager_stop_honeypot_ap(UartManager* mgr) {
     mgr->honeypot_broadcast = false;
-    mgr->honeypot_phase = false;
 }
