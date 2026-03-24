@@ -349,12 +349,12 @@ bool guardian_scene_dashboard_on_event(void* context, SceneManagerEvent event) {
                     } else if(ev.type == GuardianEventTypeBleDevice ||
                               ev.type == GuardianEventTypeBleAirTag ||
                               ev.type == GuardianEventTypeBleSpam) {
-                        // BLE: show channel and RSSI
+                        // BLE: show device name (or ssid fallback) and RSSI
                         snprintf(
                             line, sizeof(line), "[%s] %s %s %ddBm",
                             severity_tag(ev.severity),
                             event_type_tag(ev.type),
-                            ev.ssid,
+                            ev.ble_name[0] ? ev.ble_name : ev.ssid,
                             (int)ev.rssi);
                     } else {
                         // WiFi: show MAC address

@@ -63,6 +63,9 @@ typedef struct {
     uint8_t dst_mac[6];
     uint32_t frequency;
     char ble_name[16];
+    uint16_t manufacturer_id;
+    int8_t tx_power_adv;
+    bool is_tracker;
     char raw[128];
 } GuardianEvent;
 

@@ -65,6 +65,9 @@ typedef struct {
     uint8_t dst_mac[6];
     uint32_t frequency;    // Sub-GHz frequency in Hz (e.g., 433920000)
     char ble_name[16];     // BLE device short name
+    uint16_t manufacturer_id;  // BLE company ID (0xFFFF = unknown)
+    int8_t tx_power_adv;       // BLE advertised TX power (0x7F = unknown)
+    bool is_tracker;           // AirTag/SmartTag detected
     char raw[128];
 } GuardianEvent;
 

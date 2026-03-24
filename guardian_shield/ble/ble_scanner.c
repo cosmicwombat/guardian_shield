@@ -1,15 +1,15 @@
 #include "ble_scanner.h"
+#include "ble/adv_parser.h"
 #include <furi.h>
 #include <furi_hal.h>
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
 #define BLE_WORKER_STACK_SIZE 2048
-#define BLE_DWELL_TIME_MS     1500  // Cycle channels every 1.5s
-#define BLE_RSSI_POLL_MS       200  // RSSI polling interval
-#define BLE_RSSI_THRESHOLD   -75.0f // General BLE activity threshold (dBm)
-#define BLE_SPAM_THRESHOLD   -50.0f // BLE spam/flood threshold (dBm)
-#define BLE_SPAM_DURATION_MS  3000  // Sustained high RSSI = spam attack
+#define BLE_DWELL_TIME_MS      500  // Channel dwell time (faster cycling)
+#define BLE_RSSI_POLL_MS       100  // RSSI polling interval
+#define BLE_RSSI_THRESHOLD   -80.0f // Broad detection threshold (dBm)
+#define BLE_SPAM_PKT_THRESHOLD  20  // Packets in one dwell = spam
 
 typedef enum {
     BleEvtStop = (1 << 0),
@@ -35,9 +35,9 @@ struct BleScanner {
     bool running;
     uint8_t current_channel_idx;
 
-    // Spam detection
-    uint32_t spam_start_tick;
-    bool spam_detected;
+    // Packet-based spam detection
+    uint32_t dwell_pkt_count;   // Packets received during current dwell
+    bool spam_reported;         // Already reported spam for this dwell
 };
 
 // ── Timer callback ───────────────────────────────────────────────────────────
@@ -66,77 +66,79 @@ static int32_t ble_scanner_worker(void* context) {
         // Handle scan start request
         if(!(flags & FuriFlagError) && (flags & BleEvtStartScan)) {
             scanner->current_channel_idx = 0;
-            furi_hal_bt_start_rx(ble_ad_channels[0]);
+            scanner->dwell_pkt_count = 0;
+            scanner->spam_reported = false;
+            furi_hal_bt_start_packet_rx(ble_ad_channels[0], 1);
             scanner->scanning_active = true;
-            scanner->spam_start_tick = 0;
-            scanner->spam_detected = false;
         }
 
         if(!scanner->scanning_active) continue;
 
         // Handle channel cycling
         if(!(flags & FuriFlagError) && (flags & BleEvtCycle)) {
-            furi_hal_bt_stop_rx();
+            // Stop packet test to get count for outgoing channel
+            furi_hal_bt_stop_packet_test();
+
+            // Move to next channel
             scanner->current_channel_idx =
                 (scanner->current_channel_idx + 1) % NUM_BLE_CHANNELS;
-            furi_hal_bt_start_rx(ble_ad_channels[scanner->current_channel_idx]);
-
-            // Reset spam detection on channel change
-            scanner->spam_start_tick = 0;
-            scanner->spam_detected = false;
+            scanner->dwell_pkt_count = 0;
+            scanner->spam_reported = false;
+            furi_hal_bt_start_packet_rx(
+                ble_ad_channels[scanner->current_channel_idx], 1);
         }
 
         // Poll RSSI on current channel
         float rssi = furi_hal_bt_get_rssi();
 
+        // Periodically read and reset packet count
+        uint16_t pkts = furi_hal_bt_get_transmitted_packets();
+        scanner->dwell_pkt_count += pkts;
+
         if(rssi > BLE_RSSI_THRESHOLD) {
             uint32_t now = furi_get_tick();
             uint8_t channel = ble_ad_channels[scanner->current_channel_idx];
 
-            // Check for BLE spam (sustained high RSSI on advertising channel)
-            if(rssi > BLE_SPAM_THRESHOLD) {
-                if(scanner->spam_start_tick == 0) {
-                    scanner->spam_start_tick = now;
-                } else if(!scanner->spam_detected &&
-                          (now - scanner->spam_start_tick) > BLE_SPAM_DURATION_MS) {
-                    scanner->spam_detected = true;
+            // Check for BLE spam (high packet rate on advertising channel)
+            if(scanner->dwell_pkt_count > BLE_SPAM_PKT_THRESHOLD &&
+               !scanner->spam_reported) {
+                scanner->spam_reported = true;
 
-                    if(scanner->event_cb) {
-                        GuardianEvent evt = {0};
-                        evt.type = GuardianEventTypeBleSpam;
-                        evt.rssi = (int8_t)rssi;
-                        evt.channel = channel;
-                        evt.timestamp = now;
-                        snprintf(evt.ble_name, sizeof(evt.ble_name), "BLE Spam");
-                        snprintf(evt.ssid, sizeof(evt.ssid), "Ch%u FLOOD", channel);
-                        scanner->event_cb(&evt, scanner->event_ctx);
-                    }
+                if(scanner->event_cb) {
+                    GuardianEvent evt = {0};
+                    evt.type = GuardianEventTypeBleSpam;
+                    evt.rssi = (int8_t)rssi;
+                    evt.channel = channel;
+                    evt.timestamp = now;
+                    evt.manufacturer_id = 0xFFFF;
+                    evt.tx_power_adv = 0x7F;
+                    evt.is_tracker = false;
+                    snprintf(evt.ble_name, sizeof(evt.ble_name), "BLE Spam");
+                    snprintf(evt.ssid, sizeof(evt.ssid), "Ch%u FLOOD", channel);
+                    scanner->event_cb(&evt, scanner->event_ctx);
                 }
-            } else {
-                scanner->spam_start_tick = 0;
-                scanner->spam_detected = false;
             }
 
             // Report BLE device activity (not during active spam — already reported)
-            if(scanner->event_cb && !scanner->spam_detected) {
+            if(scanner->event_cb && !scanner->spam_reported) {
                 GuardianEvent evt = {0};
                 evt.type = GuardianEventTypeBleDevice;
                 evt.rssi = (int8_t)rssi;
                 evt.channel = channel;
                 evt.timestamp = now;
+                evt.manufacturer_id = 0xFFFF;
+                evt.tx_power_adv = 0x7F;
+                evt.is_tracker = false;
+                snprintf(evt.ble_name, sizeof(evt.ble_name), "BLE Ch%u", channel);
                 snprintf(evt.ssid, sizeof(evt.ssid), "BLE Ch%u", channel);
                 scanner->event_cb(&evt, scanner->event_ctx);
             }
-        } else {
-            // RSSI below threshold — reset spam timer
-            scanner->spam_start_tick = 0;
-            scanner->spam_detected = false;
         }
     }
 
-    // Cleanup: stop RX if it was active
+    // Cleanup: stop packet test if it was active
     if(scanner->scanning_active) {
-        furi_hal_bt_stop_rx();
+        furi_hal_bt_stop_packet_test();
         scanner->scanning_active = false;
     }
 

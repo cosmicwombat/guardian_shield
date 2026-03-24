@@ -1,5 +1,6 @@
 #include "event_logger.h"
 #include "config/config_manager.h"
+#include "ble/adv_parser.h"
 #include <toolbox/stream/file_stream.h>
 #include <furi_hal_rtc.h>
 #include <stdio.h>
@@ -159,6 +160,32 @@ void event_logger_log_event(EventLogger* logger, const GuardianEvent* event) {
             furi_string_cat_printf(line, has_detail ? ",\"ble_name\":\"%s\"" : ",\"details\":{\"ble_name\":\"%s\"",
                                    event->ble_name);
             has_detail = true;
+        }
+        // BLE-specific fields for BLE_DEVICE, BLE_AIRTAG, BLE_SPAM events
+        if(event->type == GuardianEventTypeBleDevice ||
+           event->type == GuardianEventTypeBleAirTag ||
+           event->type == GuardianEventTypeBleSpam) {
+            if(event->manufacturer_id != 0xFFFF) {
+                furi_string_cat_printf(line,
+                    has_detail ? ",\"manufacturer_id\":%u,\"manufacturer\":\"%s\""
+                               : ",\"details\":{\"manufacturer_id\":%u,\"manufacturer\":\"%s\"",
+                    (unsigned)event->manufacturer_id,
+                    adv_parser_manufacturer_name(event->manufacturer_id));
+                has_detail = true;
+            }
+            if(event->tx_power_adv != 0x7F) {
+                furi_string_cat_printf(line,
+                    has_detail ? ",\"tx_power\":%d"
+                               : ",\"details\":{\"tx_power\":%d",
+                    (int)event->tx_power_adv);
+                has_detail = true;
+            }
+            if(event->is_tracker) {
+                furi_string_cat_printf(line,
+                    has_detail ? ",\"is_tracker\":true"
+                               : ",\"details\":{\"is_tracker\":true");
+                has_detail = true;
+            }
         }
         if(has_detail) {
             furi_string_cat_printf(line, "}");
