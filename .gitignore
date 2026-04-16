@@ -1,2 +1,13 @@
 .DS_Store
 .superpowers/
+
+# Build artifacts
+guardian_shield/dist/
+guardian_shield/.vscode/
+
+# Compiled test binaries
+guardian_shield/tests/test_parser
+guardian_shield/tests/test_scorer
+guardian_shield/tests/test_mac_tracker
+guardian_shield/tests/test_baseline
+guardian_shield/tests/test_adv_parser

@@ -1,0 +1,145 @@
+UPDATE: Guardian Shield Log Analyzer — New Data Format & Features
+
+The Guardian Shield Flipper Zero firmware has been updated. The NDJSON log format now includes new event types, richer BLE data, session metadata, and incrementing event IDs. Update the PWA to handle these changes.
+
+---
+
+## 1. SESSION_START Metadata Event
+
+Every new session log now begins with a SESSION_START line before any detection events. Parse this first to extract session configuration context.
+
+Format:
+{"type":"SESSION_START","ts":"2026-03-24T15:28:45","firmware_version":"1.0.0","discovery_duration_ms":15000,"config":{"honeypot_ssid":"NETGEAR_5G_Guest","honeypot_broadcast":false,"sniff_probes":true,"sniff_deauths":true,"sniff_beacons":false,"detect_pwnagotchi":true,"alert_led_threshold":1,"alert_vibro_threshold":2,"alert_speaker_threshold":3}}
+
+Use this data to:
+- Display a "Session Configuration" card in the summary showing which scan modes were active, whether honeypot was broadcasting, and what alert thresholds were set.
+- Mark the first N seconds (discovery_duration_ms / 1000) of the session timeline as "Discovery Phase" with a distinct visual treatment (lighter background, dotted border, or label). During discovery, the Flipper runs scanap to capture visible SSIDs before switching to threat monitoring.
+- Show firmware_version in the session header so the user knows which build generated the data.
+- Alert threshold values map to severity levels: 0=LOW, 1=MEDIUM, 2=HIGH, 3=CRITICAL.
+
+## 2. Incrementing Event IDs
+
+Every detection event now has a unique monotonically increasing "id" field starting from 0. Previously this field was always 0.
+
+Example: {"id":42,"ts":"...","type":"PROBE_BROADCAST",...}
+
+Use the id field to:
+- Detect event gaps. If event IDs jump (e.g., id goes from 15 to 19), it means 3 events were dropped because the Flipper's internal message queue overflowed during high wireless activity. Display a warning in the timeline: "3 events lost — high activity period" at the gap location.
+- Show total captured vs expected event count in the session summary.
+
+## 3. Updated Event Type List
+
+The complete set of event types that can appear in logs:
+
+WiFi (from ESP32 Marauder):
+- BEACON — WiFi access point advertisement (from scanap discovery or sniffbeacon)
+- PROBE_BROADCAST — device probing for any network
+- PROBE_DIRECTED — device probing specifically for the honeypot SSID
+- PROBE_SCAN — repeated probes from same MAC (automated scanning tool)
+- DEAUTH — deauthentication attack frame
+- PWNAGOTCHI — Pwnagotchi automated WiFi audit tool detected
+- EVIL_TWIN — someone else broadcasting the honeypot SSID (rogue AP)
+
+Sub-GHz (from Flipper CC1101 radio):
+- RF_SIGNAL — radio signal detected on monitored frequency
+- RF_JAMMING — sustained RF energy suggesting jamming attack
+
+BLE (from Flipper STM32WB radio):
+- BLE_DEVICE — generic BLE device activity detected
+- BLE_AIRTAG — Apple FindMy network device (AirTag) or Samsung SmartTag detected
+- BLE_SPAM — BLE advertisement flood attack (>20 packets in 500ms on single channel)
+
+System:
+- SESSION_START — session metadata (always first line, see section 1)
+- SESSION_SUMMARY — session end statistics (always last line)
+- CONNECTION_LOST — ESP32 UART communication lost
+
+## 4. New BLE Fields in Event Details
+
+BLE events (BLE_DEVICE, BLE_AIRTAG, BLE_SPAM) now include additional fields in the details object:
+
+{"ssid":"BLE Ch37","channel":37,"manufacturer_id":76,"manufacturer":"Apple","tx_power":-12,"is_tracker":true}
+
+Field descriptions:
+- manufacturer_id: Numeric BLE Bluetooth SIG Company ID. 0xFFFF or omitted means unknown. Common values: 76=Apple, 117=Samsung, 224=Google, 6=Microsoft, 986=Tile.
+- manufacturer: Human-readable manufacturer name string. "Unknown" if not recognized.
+- tx_power: Advertised BLE transmit power in dBm. Can be used to estimate distance. 0x7F (127) or omitted means not available.
+- is_tracker: Boolean. True when the device matches known tracker patterns (Apple FindMy/AirTag, Samsung SmartTag). Always highlight these prominently.
+
+Note: BLE MAC addresses are currently 00:00:00:00:00:00 because the Flipper's BLE radio operates in energy detection mode without packet payload decoding. The manufacturer_id, manufacturer, tx_power, and is_tracker fields will be populated when GAP Observer mode becomes available in a future firmware update.
+
+## 5. PWA Display Updates
+
+### Tracker Alert Banner
+When any event has is_tracker:true, show a prominent alert banner at the top of the session view:
+"⚠ Tracking Device Detected — [count] tracker event(s) found in this session"
+Link to the filtered event list showing only tracker events.
+
+### Manufacturer Breakdown
+Add a pie or donut chart showing BLE events grouped by manufacturer name. This helps identify the mix of devices in the environment (how many Apple vs Samsung vs Google devices etc).
+
+### Discovery Phase Timeline
+Using discovery_duration_ms from SESSION_START, visually mark the first 15 seconds of the session timeline with a distinct style. Label it "SSID Discovery" so the user understands that BEACON events during this period are from the initial environment scan, not threat detections.
+
+### Event Gap Warnings
+Scan the id field sequence for gaps. At each gap, insert a visual marker on the timeline: a dashed line or warning icon with tooltip "N events lost — queue overflow during high activity."
+
+### Null MAC Separation
+Events with MAC address 00:00:00:00:00:00 are from BLE energy detection and Sub-GHz RF monitoring — they represent radio environment readings, not individual tracked devices. In the MAC Address Analysis view:
+- Move the 00:00:00:00:00:00 row into its own "Radio Environment" section at the bottom, separate from the WiFi device tracking table.
+- Show it as a summary: "225 BLE/RF energy readings" rather than as a device entry.
+- Do NOT include it in unique device counts.
+
+### SSID Column in MAC Table
+The MAC Address Analysis table should show the SSID associated with each MAC. This data is in the event details.ssid field. For WiFi beacons and probes, show the network name. For BLE devices, show the BLE device name or manufacturer.
+
+### OUI Vendor Lookup
+For WiFi MAC addresses (non-zero), resolve the first 3 bytes (OUI prefix) to a manufacturer name using the IEEE MA-L database. Include a bundled lookup table for the top 500 OUI prefixes. Show this as a "Vendor" column in the MAC table.
+
+### Related MAC Grouping
+MAC addresses sharing the first 5 bytes (e.g., 10:56:CA:6F:B6:E4 and 10:56:CA:6F:B6:E7) are almost certainly the same physical router broadcasting multiple SSIDs. Group these in the MAC table with an expandable row: "Router (3 SSIDs)" that expands to show each SSID.
+
+## 6. AI Analysis Prompt Updates
+
+When generating AI-powered session analysis, include this additional context in the prompt to the AI:
+
+- Reference the SESSION_START config to explain which monitoring modes were active
+- Flag any event ID gaps as periods of high activity where data was lost
+- Distinguish discovery-phase BEACON events (first 15 seconds) from threat-detected beacons
+- If is_tracker events exist, always mention them prominently in the threat assessment
+- If BLE_SPAM events exist, explain that this indicates a BLE advertisement flood attack
+- Recommend specific Guardian Shield configuration changes based on the data (e.g., "Consider raising PROBE_BROADCAST alert threshold since 90% of events are routine broadcast probes")
+- Note that BLE MACs are currently unavailable (energy detection mode) so BLE device counting is approximate
+
+## 7. Complete NDJSON Schema Reference
+
+Each line is a JSON object. All events share these base fields:
+{
+  "id": 42,                          // uint, monotonically increasing per session
+  "ts": "2026-03-24T15:28:45",      // ISO timestamp (no timezone, local to Flipper RTC)
+  "type": "PROBE_BROADCAST",         // string, one of the types listed in section 3
+  "severity": "LOW",                 // string: NONE, LOW, MEDIUM, HIGH, CRITICAL
+  "score": 10,                       // uint, threat score 0-100
+  "src_mac": "AA:BB:CC:DD:EE:FF",   // string, source MAC (00:00:00:00:00:00 for BLE/RF)
+  "rssi": -45,                       // int, signal strength in dBm (0 if unavailable)
+  "details": {                       // object, optional — type-specific fields
+    "ssid": "NetworkName",           // WiFi SSID or BLE channel label
+    "channel": 6,                    // WiFi channel or BLE advertising channel
+    "frequency": 433920000,          // Sub-GHz frequency in Hz (RF events only)
+    "ble_name": "AirPods",           // BLE device name (if decoded)
+    "manufacturer_id": 76,           // BLE company ID (if available)
+    "manufacturer": "Apple",         // BLE company name (if available)
+    "tx_power": -12,                 // BLE advertised TX power dBm (if available)
+    "is_tracker": true               // AirTag/SmartTag detection flag
+  },
+  "raw": "original marauder line"    // string, optional — raw ESP32 serial output
+}
+
+SESSION_SUMMARY (last line):
+{
+  "type": "SESSION_SUMMARY",
+  "ts": "2026-03-24T15:30:00",
+  "total_events": 342,
+  "unique_macs": 18,
+  "duration_sec": 120
+}
